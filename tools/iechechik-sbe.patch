@@ -31,10 +31,10 @@ index bda283a8..de5c7424 100644
 +CMD ["run", "-c", "/etc/sing-box/config.json"]
 +
 diff --git a/common/tls/reality_server.go b/common/tls/reality_server.go
-index 8ad59e14..368da6c8 100644
+index d9db122c..b62a26c0 100644
 --- a/common/tls/reality_server.go
 +++ b/common/tls/reality_server.go
-@@ -249,6 +249,15 @@ func (c *realityConnWrapper) CloseWrite() error {
+@@ -255,6 +255,15 @@ func (c *realityConnWrapper) CloseWrite() error {
  	return c.Close()
  }
  
@@ -51,38 +51,36 @@ index 8ad59e14..368da6c8 100644
  	return true
  }
 diff --git a/go.mod b/go.mod
-index 54b83352..d0e53186 100644
+index 2142a6e0..c76e034e 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -16,7 +16,7 @@ require (
- 	github.com/cretz/bine v0.2.0
- 	github.com/database64128/tfo-go/v2 v2.3.2
+@@ -18,7 +18,7 @@ require (
+ 	github.com/database64128/tfo-go/v2 v2.4.2
  	github.com/dblohm7/wingoes v0.0.0-20240119213807-a09d6be7affa
+ 	github.com/dolonet/mtg-multi v1.8.0
 -	github.com/enfein/mieru/v3 v3.33.0
-+	github.com/enfein/mieru/v3 v3.38.1
++	github.com/enfein/mieru/v3 v3.41.0
  	github.com/go-chi/chi/v5 v5.2.5
  	github.com/go-chi/render v1.0.3
  	github.com/go-playground/validator/v10 v10.30.1
-@@ -287,3 +287,5 @@ replace github.com/shtorm-7/go-cache/v2 => github.com/shtorm-7/go-cache/v2 v2.1.
- replace github.com/sagernet/sing => github.com/shtorm-7/sing v0.9.7-extended-1.2.1
+@@ -287,3 +287,5 @@ replace github.com/sagernet/sing => github.com/shtorm-7/sing v0.9.7-extended-1.2
+ replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-extended-1.1.2
  
- replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-extended-1.1.0
+ replace github.com/kulikov0/headless-client => github.com/shtorm-7/headless-client v0.1.0-extended-1.0.0
 +
 +replace github.com/metacubex/utls => ./vendor-utls
 diff --git a/go.sum b/go.sum
-index 3cd88bc7..c9a2a934 100644
+index 96c87dc0..3246756f 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -122,6 +122,12 @@ github.com/ebitengine/purego v0.10.0 h1:QIw4xfpWT6GWTzaW5XEKy3HXoqrJGx1ijYHzTF0/
- github.com/ebitengine/purego v0.10.0/go.mod h1:iIjxzd6CiRiOG0UyXP+V1+jWqUXVjPKLAI0mRfJZTmQ=
+@@ -122,6 +122,10 @@ github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5
+ github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
  github.com/enfein/mieru/v3 v3.33.0 h1:hv2jK8nqYHwpSG86U2rpZR2I8Aff1/J3ifRmd9NBbFc=
  github.com/enfein/mieru/v3 v3.33.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
-+github.com/enfein/mieru/v3 v3.35.0 h1:AKQT6l9R6xcYaUocpfjqE/vWEvYMxpl+071bhfDXkMY=
-+github.com/enfein/mieru/v3 v3.35.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
-+github.com/enfein/mieru/v3 v3.37.0 h1:DKBDeBmlbpNKiOXtKXqxJo/BF+KvJKnbChn6fryeyHg=
-+github.com/enfein/mieru/v3 v3.37.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
-+github.com/enfein/mieru/v3 v3.38.1 h1:UZ5zAJi0caSmaOniVy33pyY7ANxyf4PmPeLSuYZpDro=
-+github.com/enfein/mieru/v3 v3.38.1/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
++github.com/enfein/mieru/v3 v3.40.0 h1:J4M+g7YWi4eU2rYKPvEE3IdY8VB8Kw4xuybLCf+h6PU=
++github.com/enfein/mieru/v3 v3.40.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
++github.com/enfein/mieru/v3 v3.41.0 h1:B3+ZC2Hy0MoUmBvHlXOHz6REkYMRrYxEahaMg1nYhVY=
++github.com/enfein/mieru/v3 v3.41.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
  github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
  github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1mIlRU8Am5FuJP05cCM98=
  github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
@@ -99,7 +97,7 @@ index 7f8446da..cb1299fc 100644
  
  type FallbackOutboundOptions struct {
 diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
-index 05f68a11..36368d1f 100644
+index d79cf424..ea784c87 100644
 --- a/protocol/group/urltest.go
 +++ b/protocol/group/urltest.go
 @@ -50,6 +50,7 @@ type URLTest struct {
@@ -110,7 +108,7 @@ index 05f68a11..36368d1f 100644
  
  	provider       adapter.ProviderManager
  	providers      map[string]adapter.Provider
-@@ -75,6 +76,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
+@@ -74,6 +75,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
  		tolerance:                    options.Tolerance,
  		idleTimeout:                  time.Duration(options.IdleTimeout),
  		interruptExternalConnections: options.InterruptExistConnections,
@@ -118,12 +116,12 @@ index 05f68a11..36368d1f 100644
  
  		provider:       service.FromContext[adapter.ProviderManager](ctx),
  		providers:      make(map[string]adapter.Provider),
-@@ -125,7 +127,22 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -132,7 +134,22 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  			s.tags = append(s.tags, detour.Tag())
  			outbounds = append(outbounds, detour)
  		}
 -		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections)
-+		
++
 +		// --- БЛОК ПРОВЕРКИ ПЕНАЛЬТИ ---
 +		if len(s.penalties) > 0 {
 +			known := make(map[string]bool, len(s.tags))
@@ -142,9 +140,9 @@ index 05f68a11..36368d1f 100644
  		if err != nil {
  			return err
  		}
-@@ -331,9 +348,10 @@ type URLTestGroup struct {
- 	close                        chan struct{}
- 	started                      bool
+@@ -346,9 +363,10 @@ type URLTestGroup struct {
+ 	started                      atomic.Bool
+ 	closed                       atomic.Bool
  	lastActive                   common.TypedValue[time.Time]
 +	penalties                    map[string]uint16
  }
@@ -154,7 +152,7 @@ index 05f68a11..36368d1f 100644
  	if interval == 0 {
  		interval = C.DefaultURLTestInterval
  	}
-@@ -364,6 +382,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
+@@ -379,6 +397,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
  		pause:                        service.FromContext[pause.Manager](ctx),
  		interruptGroup:               interrupt.NewGroup(),
  		interruptExternalConnections: interruptExternalConnections,
@@ -162,24 +160,16 @@ index 05f68a11..36368d1f 100644
  	}, nil
  }
  
-@@ -413,14 +432,14 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
- 		if g.selectedOutboundTCP != nil {
- 			if history := g.history.LoadURLTestHistory(RealTag(g.outbound, g.selectedOutboundTCP)); history != nil {
- 				minOutbound = g.selectedOutboundTCP
--				minDelay = history.Delay
-+				minDelay = g.effectiveDelay(g.selectedOutboundTCP, history.Delay)
- 			}
- 		}
- 	case N.NetworkUDP:
- 		if g.selectedOutboundUDP != nil {
- 			if history := g.history.LoadURLTestHistory(RealTag(g.outbound, g.selectedOutboundUDP)); history != nil {
- 				minOutbound = g.selectedOutboundUDP
--				minDelay = history.Delay
-+				minDelay = g.effectiveDelay(g.selectedOutboundUDP, history.Delay)
- 			}
+@@ -438,7 +457,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+ 	if selectedOutbound != nil {
+ 		if history := g.history.LoadURLTestHistory(RealTag(selectedOutbound, network)); history != nil {
+ 			minOutbound = selectedOutbound
+-			minDelay = history.Delay
++			minDelay = g.effectiveDelay(selectedOutbound, history.Delay)
  		}
  	}
-@@ -432,8 +451,11 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+ 	for _, detour := range g.outbounds {
+@@ -449,8 +468,11 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
  		if history == nil {
  			continue
  		}
@@ -193,9 +183,9 @@ index 05f68a11..36368d1f 100644
  			minOutbound = detour
  		}
  	}
-@@ -630,3 +652,14 @@ func (g *URLTestGroup) performUpdateCheck() {
- 		g.history.NotifyUpdated()
+@@ -658,3 +680,14 @@ func (g *URLTestGroup) performUpdateCheck() bool {
  	}
+ 	return selected
  }
 +
 +func (g *URLTestGroup) effectiveDelay(detour adapter.Outbound, delay uint16) uint16 {
@@ -282,10 +272,10 @@ index 047c96c8..d0147728 100644
  func (h *httpConn) writeFlush(p []byte) (n int, err error) {
 
 diff --git a/vendor-utls/conn.go.orig b/vendor-utls/conn.go
-index 9ffdd6b2..59cec55a 100644
+index 1bb40f7e..68ee6d6a 100644
 --- a/vendor-utls/conn.go.orig
 +++ b/vendor-utls/conn.go
-@@ -1518,6 +1518,17 @@ func (c *Conn) Close() error {
+@@ -1534,6 +1534,17 @@ func (c *Conn) Close() error {
  	return alertErr
  }
  
