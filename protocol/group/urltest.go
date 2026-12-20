@@ -50,6 +50,7 @@ type URLTest struct {
 	group                        *URLTestGroup
 	checkAccess                  sync.Mutex
 	interruptExternalConnections bool
+	penalties                    map[string]uint16
 
 	provider       adapter.ProviderManager
 	providers      map[string]adapter.Provider
@@ -74,6 +75,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		tolerance:                    options.Tolerance,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
 		interruptExternalConnections: options.InterruptExistConnections,
+		penalties:                    options.Penalties,
 
 		provider:       service.FromContext[adapter.ProviderManager](ctx),
 		providers:      make(map[string]adapter.Provider),
@@ -132,7 +134,22 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			s.tags = append(s.tags, detour.Tag())
 			outbounds = append(outbounds, detour)
 		}
-		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections)
+
+		// --- БЛОК ПРОВЕРКИ ПЕНАЛЬТИ ---
+		if len(s.penalties) > 0 {
+			known := make(map[string]bool, len(s.tags))
+			for _, tag := range s.tags {
+				known[tag] = true
+			}
+			for tag := range s.penalties {
+				if !known[tag] {
+					s.logger.Warn("penalty configured for unknown outbound: ", tag)
+				}
+			}
+		}
+		// -------------------------------
+
+		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections, s.penalties)
 		if err != nil {
 			return err
 		}
@@ -346,9 +363,10 @@ type URLTestGroup struct {
 	started                      atomic.Bool
 	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
+	penalties                    map[string]uint16
 }
 
-func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
+func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool, penalties map[string]uint16) (*URLTestGroup, error) {
 	if interval == 0 {
 		interval = C.DefaultURLTestInterval
 	}
@@ -379,6 +397,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		pause:                        service.FromContext[pause.Manager](ctx),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
+		penalties:                    penalties,
 	}, nil
 }
 
@@ -438,7 +457,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	if selectedOutbound != nil {
 		if history := g.history.LoadURLTestHistory(RealTag(selectedOutbound, network)); history != nil {
 			minOutbound = selectedOutbound
-			minDelay = history.Delay
+			minDelay = g.effectiveDelay(selectedOutbound, history.Delay)
 		}
 	}
 	for _, detour := range g.outbounds {
@@ -449,8 +468,11 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		if history == nil {
 			continue
 		}
-		if minDelay == 0 || minDelay > history.Delay+g.tolerance {
-			minDelay = history.Delay
+
+		effDelay := g.effectiveDelay(detour, history.Delay)
+
+		if minDelay == 0 || uint32(minDelay) > uint32(effDelay)+(uint32)(g.tolerance) {
+			minDelay = effDelay
 			minOutbound = detour
 		}
 	}
@@ -657,4 +679,15 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
 	}
 	return selected
+}
+
+func (g *URLTestGroup) effectiveDelay(detour adapter.Outbound, delay uint16) uint16 {
+	if penalty, ok := g.penalties[detour.Tag()]; ok {
+		total := uint32(delay) + uint32(penalty)
+		if total > 65535 {
+			return 65535
+		}
+		return uint16(total)
+	}
+	return delay
 }

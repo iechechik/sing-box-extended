@@ -1,0 +1,295 @@
+diff --git a/.gitignore b/.gitignore
+index 94af8cfe..7be29083 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -29,4 +29,8 @@ logs
+ /*.db-wal
+ /*.db.backup.*
+ /test_download.bin
+-/wget-log
+\ No newline at end of file
++/wget-log
++vendor-utls/
++!vendor-utls/conn.go
++vendor-mieru
++*.orig
+diff --git a/Dockerfile b/Dockerfile
+index bda283a8..de5c7424 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,4 +1,5 @@
+-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
++FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
++RUN apk add --no-cache gcc musl-dev git
+ LABEL maintainer="shtorm-7"
+ COPY . /go/src/github.com/sagernet/sing-box
+ WORKDIR /go/src/github.com/sagernet/sing-box
+@@ -29,3 +30,5 @@ RUN set -ex \
+     && apk add --no-cache --upgrade bash tzdata ca-certificates nftables
+ COPY --from=builder /go/bin/sing-box /usr/local/bin/sing-box
+ ENTRYPOINT ["sing-box"]
++CMD ["run", "-c", "/etc/sing-box/config.json"]
++
+diff --git a/common/tls/reality_server.go b/common/tls/reality_server.go
+index d9db122c..b62a26c0 100644
+--- a/common/tls/reality_server.go
++++ b/common/tls/reality_server.go
+@@ -255,6 +255,15 @@ func (c *realityConnWrapper) CloseWrite() error {
+ 	return c.Close()
+ }
+ 
++// Close frees TLS internal buffers after closing the connection.
++// FreeBuffers() is safe to call here because Close() guarantees
++// no concurrent reads are in progress after the connection is shut down.
++func (c *realityConnWrapper) Close() error {
++	err := c.Conn.Close()
++	c.Conn.FreeBuffers()
++	return err
++}
++
+ func (c *realityConnWrapper) ReaderReplaceable() bool {
+ 	return true
+ }
+diff --git a/go.mod b/go.mod
+index 2142a6e0..c76e034e 100644
+--- a/go.mod
++++ b/go.mod
+@@ -18,7 +18,7 @@ require (
+ 	github.com/database64128/tfo-go/v2 v2.4.2
+ 	github.com/dblohm7/wingoes v0.0.0-20240119213807-a09d6be7affa
+ 	github.com/dolonet/mtg-multi v1.8.0
+-	github.com/enfein/mieru/v3 v3.33.0
++	github.com/enfein/mieru/v3 v3.41.0
+ 	github.com/go-chi/chi/v5 v5.2.5
+ 	github.com/go-chi/render v1.0.3
+ 	github.com/go-playground/validator/v10 v10.30.1
+@@ -287,3 +287,5 @@ replace github.com/sagernet/sing => github.com/shtorm-7/sing v0.9.7-extended-1.2
+ replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-extended-1.1.2
+ 
+ replace github.com/kulikov0/headless-client => github.com/shtorm-7/headless-client v0.1.0-extended-1.0.0
++
++replace github.com/metacubex/utls => ./vendor-utls
+diff --git a/go.sum b/go.sum
+index 96c87dc0..3246756f 100644
+--- a/go.sum
++++ b/go.sum
+@@ -122,6 +122,10 @@ github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5
+ github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
+ github.com/enfein/mieru/v3 v3.33.0 h1:hv2jK8nqYHwpSG86U2rpZR2I8Aff1/J3ifRmd9NBbFc=
+ github.com/enfein/mieru/v3 v3.33.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
++github.com/enfein/mieru/v3 v3.40.0 h1:J4M+g7YWi4eU2rYKPvEE3IdY8VB8Kw4xuybLCf+h6PU=
++github.com/enfein/mieru/v3 v3.40.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
++github.com/enfein/mieru/v3 v3.41.0 h1:B3+ZC2Hy0MoUmBvHlXOHz6REkYMRrYxEahaMg1nYhVY=
++github.com/enfein/mieru/v3 v3.41.0/go.mod h1:zJBUCsi5rxyvHM8fjFf+GLaEl4OEjjBXr1s5F6Qd3hM=
+ github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
+ github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1mIlRU8Am5FuJP05cCM98=
+ github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
+diff --git a/option/group.go b/option/group.go
+index 7f8446da..cb1299fc 100644
+--- a/option/group.go
++++ b/option/group.go
+@@ -15,6 +15,7 @@ type URLTestOutboundOptions struct {
+ 	Tolerance                 uint16             `json:"tolerance,omitempty"`
+ 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
+ 	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
++        Penalties                 map[string]uint16  `json:"penalties,omitempty"`
+ }
+ 
+ type FallbackOutboundOptions struct {
+diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
+index d79cf424..ea784c87 100644
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -50,6 +50,7 @@ type URLTest struct {
+ 	group                        *URLTestGroup
+ 	checkAccess                  sync.Mutex
+ 	interruptExternalConnections bool
++	penalties                    map[string]uint16
+ 
+ 	provider       adapter.ProviderManager
+ 	providers      map[string]adapter.Provider
+@@ -74,6 +75,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		tolerance:                    options.Tolerance,
+ 		idleTimeout:                  time.Duration(options.IdleTimeout),
+ 		interruptExternalConnections: options.InterruptExistConnections,
++		penalties:                    options.Penalties,
+ 
+ 		provider:       service.FromContext[adapter.ProviderManager](ctx),
+ 		providers:      make(map[string]adapter.Provider),
+@@ -132,7 +134,22 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 			s.tags = append(s.tags, detour.Tag())
+ 			outbounds = append(outbounds, detour)
+ 		}
+-		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections)
++
++		// --- БЛОК ПРОВЕРКИ ПЕНАЛЬТИ ---
++		if len(s.penalties) > 0 {
++			known := make(map[string]bool, len(s.tags))
++			for _, tag := range s.tags {
++				known[tag] = true
++			}
++			for tag := range s.penalties {
++				if !known[tag] {
++					s.logger.Warn("penalty configured for unknown outbound: ", tag)
++				}
++			}
++		}
++		// -------------------------------
++
++		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections, s.penalties)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -346,9 +363,10 @@ type URLTestGroup struct {
+ 	started                      atomic.Bool
+ 	closed                       atomic.Bool
+ 	lastActive                   common.TypedValue[time.Time]
++	penalties                    map[string]uint16
+ }
+ 
+-func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
++func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool, penalties map[string]uint16) (*URLTestGroup, error) {
+ 	if interval == 0 {
+ 		interval = C.DefaultURLTestInterval
+ 	}
+@@ -379,6 +397,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
+ 		pause:                        service.FromContext[pause.Manager](ctx),
+ 		interruptGroup:               interrupt.NewGroup(),
+ 		interruptExternalConnections: interruptExternalConnections,
++		penalties:                    penalties,
+ 	}, nil
+ }
+ 
+@@ -438,7 +457,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+ 	if selectedOutbound != nil {
+ 		if history := g.history.LoadURLTestHistory(RealTag(selectedOutbound, network)); history != nil {
+ 			minOutbound = selectedOutbound
+-			minDelay = history.Delay
++			minDelay = g.effectiveDelay(selectedOutbound, history.Delay)
+ 		}
+ 	}
+ 	for _, detour := range g.outbounds {
+@@ -449,8 +468,11 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+ 		if history == nil {
+ 			continue
+ 		}
+-		if minDelay == 0 || minDelay > history.Delay+g.tolerance {
+-			minDelay = history.Delay
++
++		effDelay := g.effectiveDelay(detour, history.Delay)
++
++		if minDelay == 0 || uint32(minDelay) > uint32(effDelay)+(uint32)(g.tolerance) {
++			minDelay = effDelay
+ 			minOutbound = detour
+ 		}
+ 	}
+@@ -658,3 +680,14 @@ func (g *URLTestGroup) performUpdateCheck() bool {
+ 	}
+ 	return selected
+ }
++
++func (g *URLTestGroup) effectiveDelay(detour adapter.Outbound, delay uint16) uint16 {
++	if penalty, ok := g.penalties[detour.Tag()]; ok {
++		total := uint32(delay) + uint32(penalty)
++		if total > 65535 {
++			return 65535
++		}
++		return uint16(total)
++	}
++	return delay
++}
+diff --git a/release/DEFAULT_BUILD_TAGS_DOCKER b/release/DEFAULT_BUILD_TAGS_DOCKER
+index c08c2388..6fc0c5da 100644
+--- a/release/DEFAULT_BUILD_TAGS_DOCKER
++++ b/release/DEFAULT_BUILD_TAGS_DOCKER
+@@ -1 +1 @@
+-with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_manager,with_admin_panel,with_masque,with_mtproxy,with_ccm,with_ocm,with_trusttunnel,with_call,with_sudoku,with_naive_outbound,with_musl,badlinkname,tfogo_checklinkname0
++with_gvisor,with_quic,with_wireguard,with_utls,with_acme,with_clash_api,with_masque,with_trusttunnel,with_sudoku,with_musl,badlinkname,tfogo_checklinkname0,with_profiler
+diff --git a/transport/trusttunnel/protocol.go b/transport/trusttunnel/protocol.go
+index 047c96c8..d0147728 100644
+--- a/transport/trusttunnel/protocol.go
++++ b/transport/trusttunnel/protocol.go
+@@ -72,6 +72,7 @@ type httpConn struct {
+ 	deadline   *time.Timer
+ 	done       chan struct{}
+ 	closed     bool
++        closeOnce  sync.Once
+ 
+ 	mtx sync.Mutex
+ }
+@@ -96,30 +97,28 @@ func (h *httpConn) waitCreated() error {
+ }
+ 
+ func (h *httpConn) Close() error {
+-	h.mtx.Lock()
+-	h.closed = true
+-	h.mtx.Unlock()
+-	h.setup(nil, net.ErrClosed)
+-	if closer, ok := h.writer.(io.Closer); ok {
+-		_ = closer.Close()
+-	}
+-	if h.body != nil {
+-		_ = h.body.Close()
+-	}
+-	if h.cancelFn != nil {
+-		h.cancelFn()
+-	}
+-	if h.closeFn != nil {
+-		h.closeFn()
+-	}
+-	if h.done != nil {
+-		select {
+-		case <-h.done:
+-		default:
+-			close(h.done)
+-		}
+-	}
+-	return nil
++        h.closeOnce.Do(func() {
++                h.mtx.Lock()
++                h.closed = true
++                h.mtx.Unlock()
++                h.setup(nil, net.ErrClosed)
++                if closer, ok := h.writer.(io.Closer); ok {
++                        _ = closer.Close()
++                }
++                if h.body != nil {
++                        _ = h.body.Close()
++                }
++                if h.cancelFn != nil {
++                        h.cancelFn()
++                }
++                if h.closeFn != nil {
++                        h.closeFn()
++                }
++                if h.done != nil {
++                        close(h.done)
++                }
++        })
++        return nil
+ }
+ 
+ func (h *httpConn) writeFlush(p []byte) (n int, err error) {
+
+diff --git a/vendor-utls/conn.go.orig b/vendor-utls/conn.go
+index 1bb40f7e..68ee6d6a 100644
+--- a/vendor-utls/conn.go.orig
++++ b/vendor-utls/conn.go
+@@ -1534,6 +1534,17 @@ func (c *Conn) Close() error {
+ 	return alertErr
+ }
+ 
++// FreeBuffers releases memory held by internal read buffers (rawInput, hand).
++// Must be called only after the connection is fully closed and no goroutines
++// are reading from it. Replaces buffer values with empty ones so GC can reclaim
++// the backing arrays that grew during large data transfers (iperf, speedtest).
++func (c *Conn) FreeBuffers() {
++	c.in.Lock()
++	c.rawInput = bytes.Buffer{}
++	c.hand = bytes.Buffer{}
++	c.in.Unlock()
++}
++
+ var errEarlyCloseWrite = errors.New("tls: CloseWrite called before handshake complete")
+ 
+ // CloseWrite shuts down the writing side of the connection. It should only be

@@ -17,7 +17,7 @@ require (
 	github.com/database64128/tfo-go/v2 v2.4.2
 	github.com/dblohm7/wingoes v0.0.0-20240119213807-a09d6be7affa
 	github.com/dolonet/mtg-multi v1.8.0
-	github.com/enfein/mieru/v3 v3.33.0
+	github.com/enfein/mieru/v3 v3.41.0
 	github.com/go-chi/chi/v5 v5.2.5
 	github.com/go-chi/render v1.0.3
 	github.com/go-playground/validator/v10 v10.30.1
@@ -282,3 +282,5 @@ replace github.com/sagernet/sing-mux => github.com/shtorm-7/sing-mux v0.3.10-ext
 replace github.com/shtorm-7/rmux => github.com/shtorm-7/rmux v1.0.2
 
 replace github.com/kulikov0/headless-client => github.com/shtorm-7/headless-client v0.1.0-extended-1.0.0
+
+replace github.com/metacubex/utls => ./vendor-utls
