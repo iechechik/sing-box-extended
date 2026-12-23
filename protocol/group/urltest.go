@@ -6,6 +6,8 @@ import (
 	"maps"
 	"net"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -218,7 +220,7 @@ func (s *URLTest) CheckOutbounds() {
 }
 
 func (s *URLTest) PerformUpdateCheck() {
-	if s.group.performUpdateCheck() {
+	if s.group.performUpdateCheck("api request") {
 		s.group.history.NotifyUpdated()
 	}
 }
@@ -542,7 +544,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	defer g.checking.Store(false)
 	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
 	if ctx.Err() == nil {
-		g.performUpdateCheck()
+		g.performUpdateCheck("scheduled check")
 	}
 	g.history.NotifyUpdated()
 	return result, nil
@@ -665,17 +667,19 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 	}
 }
 
-func (g *URLTestGroup) performUpdateCheck() bool {
+func (g *URLTestGroup) performUpdateCheck(reason string) bool {
 	g.updateAccess.Lock()
 	defer g.updateAccess.Unlock()
 	var (
 		updated  bool
 		selected bool
+		changes  []string
 	)
 	selectedOutboundTCP := g.selectedOutboundTCP.Load()
 	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && (selectedOutboundTCP == nil || (exists && outbound != selectedOutboundTCP)) {
 		if selectedOutboundTCP != nil {
 			updated = true
+			changes = append(changes, "tcp "+g.describeChange(selectedOutboundTCP, outbound, N.NetworkTCP))
 		}
 		g.selectedOutboundTCP.Store(outbound)
 		selected = true
@@ -684,6 +688,7 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && (selectedOutboundUDP == nil || (exists && outbound != selectedOutboundUDP)) {
 		if selectedOutboundUDP != nil {
 			updated = true
+			changes = append(changes, "udp "+g.describeChange(selectedOutboundUDP, outbound, N.NetworkUDP))
 		}
 		g.selectedOutboundUDP.Store(outbound)
 		selected = true
@@ -691,7 +696,41 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 	if updated {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
 	}
+	if len(changes) > 0 {
+		g.logger.Notice(strings.Join(changes, ", "), " (", reason, ") delays: ", g.describeDelays(N.NetworkTCP))
+	}
 	return selected
+}
+
+func (g *URLTestGroup) delayString(detour adapter.Outbound, network string) string {
+	history := g.history.LoadURLTestHistory(RealTag(detour, network))
+	if history == nil {
+		return "no history"
+	}
+	return strconv.FormatUint(uint64(history.Delay), 10) + "ms"
+}
+
+func (g *URLTestGroup) describeChange(prev, next adapter.Outbound, network string) string {
+	return prev.Tag() + " (" + g.delayString(prev, network) + ") -> " + next.Tag() + " (" + g.delayString(next, network) + ")"
+}
+
+func (g *URLTestGroup) describeDelays(network string) string {
+	var sb strings.Builder
+	for _, outbound := range g.outbounds {
+		if sb.Len() > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(outbound.Tag())
+		sb.WriteString("=")
+		history := g.history.LoadURLTestHistory(RealTag(outbound, network))
+		if history == nil {
+			sb.WriteString("-")
+		} else {
+			sb.WriteString(strconv.FormatUint(uint64(history.Delay), 10))
+			sb.WriteString("ms")
+		}
+	}
+	return sb.String()
 }
 
 // reportOutboundFailure handles a failed dial through this group. Instead of
@@ -705,7 +744,7 @@ func (g *URLTestGroup) reportOutboundFailure(outbound adapter.Outbound, network 
 	}
 	if g.link == "" {
 		g.history.DeleteURLTestHistory(RealTag(outbound, network))
-		g.performUpdateCheck()
+		g.performUpdateCheck("dial failure")
 		g.history.NotifyUpdated()
 		return
 	}
@@ -744,7 +783,7 @@ func (g *URLTestGroup) probeOutbound(outbound adapter.Outbound, network string) 
 	} else if g.history.LoadURLTestHistory(tag) == nil {
 		g.logger.Warn("outbound ", outbound.Tag(), " failed probe")
 	}
-	g.performUpdateCheck()
+	g.performUpdateCheck("probe")
 	g.history.NotifyUpdated()
 }
 

@@ -18,6 +18,13 @@
    - `Dockerfile`: жестко зашит вызов команды `sing-box run -c /etc/sing-box/config.json` для предотвращения ошибки в конфиге VyOS (не мешает, если аргументы переданы при запуске).
    - Изменен `release/DEFAULT_BUILD_TAGS_DOCKER` под нужды личной сборки (удалены неиспользуемые теги).
 
+5. **URLTest — внеплановая проба вместо мгновенного переключения** (`protocol/group/urltest.go`, `route/conn.go`, `adapter/experimental.go`):
+   - при ошибке dial (кроме timeout/cancel/close) история outbound больше не удаляется и лидер не переключается сразу — запускается внеплановая проба только этого outbound (тот же тестовый URL, `force=true`), не чаще 1 раза в 30 с на outbound, таймаут пробы 5 с;
+   - проба прошла — история обновляется свежей задержкой, пересчёт по обычным правилам (с `tolerance`/`penalties`); не прошла или не уложилась в 5 с — история удаляется и выбор переключается;
+   - в `performUpdateCheck` возвращена проверка `exists` (как было до 2.7.4);
+   - в раунде до 16 параллельных замеров (было 10);
+   - логи уровня notice: `probing outbound <tag> after failed connection: tcp|udp` и смена лидера `<tcp|udp> <old> (Nms) -> <new> (Nms) (scheduled check|probe|dial failure|api request) delays: ...`.
+
 ## Инструменты
 
 В папке `tools/` находятся скрипты для развертывания и обновления:
