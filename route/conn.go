@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,7 +126,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
-		m.deleteURLTestHistory(metadata.OutboundChain, err)
+		m.deleteURLTestHistory(metadata.OutboundChain, err, N.NetworkTCP)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
@@ -199,7 +198,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
+			m.deleteURLTestHistory(metadata.OutboundChain, err, N.NetworkUDP)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -225,7 +224,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "listen packet connection", dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
+			m.deleteURLTestHistory(metadata.OutboundChain, err, N.NetworkUDP)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -287,7 +286,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
 }
 
-func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
+func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error, network string) {
 	if E.IsClosedOrCanceled(err) {
 		return
 	}
@@ -298,9 +297,9 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	if len(urlTestGroups) == 0 {
 		return
 	}
-	m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
-	for _, group := range slices.Backward(urlTestGroups) {
-		group.PerformUpdateCheck()
+	leaf := chain[len(chain)-1]
+	for _, group := range urlTestGroups {
+		group.ReportOutboundFailure(leaf, network)
 	}
 }
 

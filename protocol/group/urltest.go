@@ -27,6 +27,15 @@ import (
 	"github.com/sagernet/sing/service/pause"
 )
 
+const (
+	// probeCooldown limits how often a single outbound may be probed after a
+	// failed dial: at most one probe per outbound per cooldown window.
+	probeCooldown = 30 * time.Second
+	// probeTimeout bounds a single-outbound probe. It is intentionally shorter
+	// than C.TCPTimeout so a dead outbound is replaced without a long stall.
+	probeTimeout = 5 * time.Second
+)
+
 func RegisterURLTest(registry *outbound.Registry) {
 	outbound.Register[option.URLTestOutboundOptions](registry, C.TypeURLTest, NewURLTest)
 }
@@ -214,6 +223,10 @@ func (s *URLTest) PerformUpdateCheck() {
 	}
 }
 
+func (s *URLTest) ReportOutboundFailure(outbound adapter.Outbound, network string) {
+	s.group.reportOutboundFailure(outbound, network)
+}
+
 func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	group := s.group
 	if group == nil {
@@ -255,8 +268,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !E.IsClosedOrCanceled(err) {
-		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
-		s.PerformUpdateCheck()
+		s.group.reportOutboundFailure(outbound, N.NetworkName(network))
 	}
 	return nil, err
 }
@@ -276,8 +288,7 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !E.IsClosedOrCanceled(err) {
-		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
-		s.PerformUpdateCheck()
+		s.group.reportOutboundFailure(outbound, N.NetworkUDP)
 	}
 	return nil, err
 }
@@ -364,6 +375,8 @@ type URLTestGroup struct {
 	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 	penalties                    map[string]uint16
+	probeAccess                  sync.Mutex
+	probeLast                    map[string]time.Time
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool, penalties map[string]uint16) (*URLTestGroup, error) {
@@ -660,7 +673,7 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 		selected bool
 	)
 	selectedOutboundTCP := g.selectedOutboundTCP.Load()
-	if outbound, _ := g.Select(N.NetworkTCP); outbound != nil && outbound != selectedOutboundTCP {
+	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && (selectedOutboundTCP == nil || (exists && outbound != selectedOutboundTCP)) {
 		if selectedOutboundTCP != nil {
 			updated = true
 		}
@@ -668,7 +681,7 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 		selected = true
 	}
 	selectedOutboundUDP := g.selectedOutboundUDP.Load()
-	if outbound, _ := g.Select(N.NetworkUDP); outbound != nil && outbound != selectedOutboundUDP {
+	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && (selectedOutboundUDP == nil || (exists && outbound != selectedOutboundUDP)) {
 		if selectedOutboundUDP != nil {
 			updated = true
 		}
@@ -679,6 +692,60 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
 	}
 	return selected
+}
+
+// reportOutboundFailure handles a failed dial through this group. Instead of
+// dropping the outbound's history and re-selecting immediately (which turns a
+// single failed destination or a transient tunnel hiccup into a leader change),
+// a rate-limited single-outbound URL test is scheduled and the selection is
+// updated only after that probe has returned its result.
+func (g *URLTestGroup) reportOutboundFailure(outbound adapter.Outbound, network string) {
+	if outbound == nil {
+		return
+	}
+	if g.link == "" {
+		g.history.DeleteURLTestHistory(RealTag(outbound, network))
+		g.performUpdateCheck()
+		g.history.NotifyUpdated()
+		return
+	}
+	if g.checking.Load() {
+		// A scheduled test round is running and will refresh the history anyway.
+		return
+	}
+	tag := RealTag(outbound, network)
+	now := time.Now()
+	g.probeAccess.Lock()
+	if g.probeLast == nil {
+		g.probeLast = make(map[string]time.Time)
+	}
+	if last, loaded := g.probeLast[tag]; loaded && now.Sub(last) < probeCooldown {
+		g.probeAccess.Unlock()
+		return
+	}
+	g.probeLast[tag] = now
+	g.probeAccess.Unlock()
+	go g.probeOutbound(outbound, network)
+}
+
+func (g *URLTestGroup) probeOutbound(outbound adapter.Outbound, network string) {
+	tag := RealTag(outbound, network)
+	ctx, cancel := context.WithTimeout(g.ctx, probeTimeout)
+	defer cancel()
+	g.logger.Info("probing outbound ", outbound.Tag(), " after failed connection: ", network)
+	urlTestOutbounds(ctx, g.outbound, g.history, g.logger, []adapter.Outbound{outbound}, g.link, g.interval, true)
+	if g.ctx.Err() != nil {
+		return
+	}
+	if ctx.Err() != nil {
+		// The probe did not finish within probeTimeout.
+		g.history.DeleteURLTestHistory(tag)
+		g.logger.Warn("outbound ", outbound.Tag(), " probe timed out")
+	} else if g.history.LoadURLTestHistory(tag) == nil {
+		g.logger.Warn("outbound ", outbound.Tag(), " failed probe")
+	}
+	g.performUpdateCheck()
+	g.history.NotifyUpdated()
 }
 
 func (g *URLTestGroup) effectiveDelay(detour adapter.Outbound, delay uint16) uint16 {
