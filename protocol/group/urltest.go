@@ -574,7 +574,7 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 }
 
 func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
+	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](16))
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
 		outbound: outboundManager,
@@ -732,7 +732,7 @@ func (g *URLTestGroup) probeOutbound(outbound adapter.Outbound, network string) 
 	tag := RealTag(outbound, network)
 	ctx, cancel := context.WithTimeout(g.ctx, probeTimeout)
 	defer cancel()
-	g.logger.Info("probing outbound ", outbound.Tag(), " after failed connection: ", network)
+	g.logger.Notice("probing outbound ", outbound.Tag(), " after failed connection: ", network)
 	urlTestOutbounds(ctx, g.outbound, g.history, g.logger, []adapter.Outbound{outbound}, g.link, g.interval, true)
 	if g.ctx.Err() != nil {
 		return
