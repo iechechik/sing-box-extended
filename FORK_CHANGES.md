@@ -18,12 +18,15 @@
    - `Dockerfile`: жестко зашит вызов команды `sing-box run -c /etc/sing-box/config.json` для предотвращения ошибки в конфиге VyOS (не мешает, если аргументы переданы при запуске).
    - Изменен `release/DEFAULT_BUILD_TAGS_DOCKER` под нужды личной сборки (удалены неиспользуемые теги).
 
-5. **URLTest — внеплановая проба вместо мгновенного переключения** (`protocol/group/urltest.go`, `route/conn.go`, `adapter/experimental.go`):
-   - при ошибке dial (кроме timeout/cancel/close) история outbound больше не удаляется и лидер не переключается сразу — запускается внеплановая проба только этого outbound (тот же тестовый URL, `force=true`), не чаще 1 раза в 30 с на outbound, таймаут пробы 5 с;
-   - проба прошла — история обновляется свежей задержкой, пересчёт по обычным правилам (с `tolerance`/`penalties`); не прошла или не уложилась в 5 с — история удаляется и выбор переключается;
-   - в `performUpdateCheck` возвращена проверка `exists` (как было до 2.7.4);
-   - в раунде до 16 параллельных замеров (было 10);
-   - логи уровня notice: `probing outbound <tag> after failed connection: tcp|udp` и смена лидера `<tcp|udp> <old> (Nms) -> <new> (Nms) (scheduled check|probe|dial failure|api request) delays: ...`.
+5. **URLTest — notice-лог смены лидера и версия в строке старта** (`protocol/group/urltest.go`, `box.go`):
+   - при смене выбранного outbound пишется NOTICE-строка (префикс логгера `outbound/urltest[<группа>]`):
+     `tcp <old> (Nms) -> <new> (Nms)[, udp <old> (Nms) -> <new> (Nms)] (<причина>) delays: tag=...ms, ...`;
+     задержки в строке берутся для той сети (`tcp`/`udp`), в которой сменился лидер;
+   - причина: `scheduled check` — плановый замер и пересчёт (в т.ч. замер группы через Clash API); `forced check` — замер отдельного узла через Clash API (дашборд) или ошибка дозвона routed-соединения (`route/conn.go`); `dial failure` — ошибка дозвона в `DialContext`/`ListenPacket` самой группы;
+   - в `performUpdateCheck` действует условие `exists`: если истории замеров нет вовсе (все замеры пропали), лидер остаётся прежним, а не берётся первый из списка (как было до 2.7.4);
+   - в строку старта добавлена версия: `sing-box started (0.40s) version <версия>`;
+   - в раунде до 16 параллельных замеров (`WithConcurrencyNum[any](16)` вместо 10) — чтобы за один проход проверялись все outbound'ы групп с >10 участниками;
+   - внеплановая проба outbound не используется: поведение при ошибке дозвона как в апстриме (удаление истории и пересчёт).
 
 ## Инструменты
 
