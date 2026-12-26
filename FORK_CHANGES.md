@@ -29,6 +29,10 @@
    - в раунде до 16 параллельных замеров (`WithConcurrencyNum[any](16)` вместо 10) — чтобы за один проход проверялись все outbound'ы групп с >10 участниками;
    - внеплановая проба outbound не используется: поведение при ошибке дозвона как в апстриме (удаление истории и пересчёт).
 
+6. **WireGuard/AWG: ошибки connect из gVisor теперь отдаются как errno** (`transport/wireguard/device_stack_gonet.go`):
+   - gVisor-ошибки (`*tcpip.ErrTimeout`, `ErrConnectionRefused`, `ErrConnectionReset`, `ErrHostUnreachable`, `ErrNetworkUnreachable`) маппятся в соответствующие `syscall.Errno`  вместо `errors.New(err.String())`; у `net.OpError` снова работают `Timeout()`/`Temporary()`; 
+   - следствие: таймаут дозвона через wireguard/awg к недостижимой цели распознаётся  `E.IsClosedOrCanceled(err)` → `deleteURLTestHistory()`/`performUpdateCheck()` не стирают историю outbound'а; раньше одна недостижимая цель «убивала» awg и переключала группу.                                
+                                                           
 ## Инструменты
 
 В папке `tools/` находятся скрипты для развертывания и обновления:
