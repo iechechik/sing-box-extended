@@ -451,8 +451,6 @@ func (g *URLTestGroup) Close() error {
 }
 
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
-	var minDelay uint16
-	var minOutbound adapter.Outbound
 	var selectedOutbound adapter.Outbound
 	switch network {
 	case N.NetworkTCP:
@@ -460,12 +458,10 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	case N.NetworkUDP:
 		selectedOutbound = g.selectedOutboundUDP.Load()
 	}
-	if selectedOutbound != nil {
-		if history := g.history.LoadURLTestHistory(RealTag(selectedOutbound, network)); history != nil {
-			minOutbound = selectedOutbound
-			minDelay = g.effectiveDelay(selectedOutbound, history.Delay)
-		}
-	}
+	var (
+		bestOutbound adapter.Outbound
+		bestDelay    uint16
+	)
 	for _, detour := range g.outbounds {
 		if !common.Contains(detour.Network(), network) {
 			continue
@@ -474,15 +470,13 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		if history == nil {
 			continue
 		}
-
 		effDelay := g.effectiveDelay(detour, history.Delay)
-
-		if minDelay == 0 || uint32(minDelay) > uint32(effDelay)+(uint32)(g.tolerance) {
-			minDelay = effDelay
-			minOutbound = detour
+		if bestOutbound == nil || effDelay < bestDelay {
+			bestOutbound = detour
+			bestDelay = effDelay
 		}
 	}
-	if minOutbound == nil {
+	if bestOutbound == nil {
 		for _, detour := range g.outbounds {
 			if !common.Contains(detour.Network(), network) {
 				continue
@@ -491,7 +485,20 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		}
 		return nil, false
 	}
-	return minOutbound, true
+	if selectedOutbound != nil {
+		for _, detour := range g.outbounds {
+			if detour != selectedOutbound {
+				continue
+			}
+			if history := g.history.LoadURLTestHistory(RealTag(selectedOutbound, network)); history != nil {
+				if uint32(g.effectiveDelay(selectedOutbound, history.Delay)) <= uint32(bestDelay)+uint32(g.tolerance) {
+					return selectedOutbound, true
+				}
+			}
+			break
+		}
+	}
+	return bestOutbound, true
 }
 
 func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
@@ -661,18 +668,21 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 func (g *URLTestGroup) performUpdateCheck(reason string) bool {
 	g.updateAccess.Lock()
 	defer g.updateAccess.Unlock()
+	type change struct {
+		network string
+		prev    adapter.Outbound
+		next    adapter.Outbound
+	}
 	var (
 		updated  bool
 		selected bool
-		changes  []string
-		network  string
+		changes  []change
 	)
 	selectedOutboundTCP := g.selectedOutboundTCP.Load()
 	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && (selectedOutboundTCP == nil || (exists && outbound != selectedOutboundTCP)) {
 		if selectedOutboundTCP != nil {
 			updated = true
-			network = N.NetworkTCP
-			changes = append(changes, "tcp "+g.describeChange(selectedOutboundTCP, outbound, N.NetworkTCP))
+			changes = append(changes, change{network: N.NetworkTCP, prev: selectedOutboundTCP, next: outbound})
 		}
 		g.selectedOutboundTCP.Store(outbound)
 		selected = true
@@ -681,17 +691,32 @@ func (g *URLTestGroup) performUpdateCheck(reason string) bool {
 	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && (selectedOutboundUDP == nil || (exists && outbound != selectedOutboundUDP)) {
 		if selectedOutboundUDP != nil {
 			updated = true
-			if network == "" {
-				network = N.NetworkUDP
-			}
-			changes = append(changes, "udp "+g.describeChange(selectedOutboundUDP, outbound, N.NetworkUDP))
+			changes = append(changes, change{network: N.NetworkUDP, prev: selectedOutboundUDP, next: outbound})
 		}
 		g.selectedOutboundUDP.Store(outbound)
 		selected = true
 	}
 	if updated {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
-		g.logger.Notice(strings.Join(changes, ", "), " (", reason, ") delays: ", g.describeDelays(network))
+		var summary string
+		switch {
+		case len(changes) == 1:
+			c := changes[0]
+			summary = c.network + ":" + g.describeChange(c.prev, c.next, c.network)
+		case changes[0].prev == changes[1].prev && changes[0].next == changes[1].next:
+			c := changes[0]
+			summary = g.describeChange(c.prev, c.next, c.network)
+		case changes[0].prev == changes[1].prev:
+			first, second := changes[0], changes[1]
+			summary = g.describeOutbound(first.prev, first.network) + " -> " +
+				first.network + ":" + g.describeOutbound(first.next, first.network) + ", " +
+				second.network + ":" + g.describeOutbound(second.next, second.network)
+		default:
+			first, second := changes[0], changes[1]
+			summary = first.network + ":" + g.describeChange(first.prev, first.next, first.network) + "; " +
+				second.network + ":" + g.describeChange(second.prev, second.next, second.network)
+		}
+		g.logger.Notice(summary, " (", reason, "), ", g.describeAlive(changes[0].network))
 	}
 	return selected
 }
@@ -699,32 +724,36 @@ func (g *URLTestGroup) performUpdateCheck(reason string) bool {
 func (g *URLTestGroup) delayString(detour adapter.Outbound, network string) string {
 	history := g.history.LoadURLTestHistory(RealTag(detour, network))
 	if history == nil {
-		return "no history"
+		return "-"
 	}
 	return strconv.FormatUint(uint64(history.Delay), 10) + "ms"
 }
 
-func (g *URLTestGroup) describeChange(prev, next adapter.Outbound, network string) string {
-	return prev.Tag() + " (" + g.delayString(prev, network) + ") -> " + next.Tag() + " (" + g.delayString(next, network) + ")"
+func (g *URLTestGroup) describeOutbound(detour adapter.Outbound, network string) string {
+	return detour.Tag() + " (" + g.delayString(detour, network) + ")"
 }
 
-func (g *URLTestGroup) describeDelays(network string) string {
-	var sb strings.Builder
+func (g *URLTestGroup) describeChange(prev, next adapter.Outbound, network string) string {
+	return g.describeOutbound(prev, network) + " -> " + g.describeOutbound(next, network)
+}
+
+func (g *URLTestGroup) describeAlive(network string) string {
+	var (
+		aliveCount int
+		deadTags   []string
+	)
 	for _, outbound := range g.outbounds {
-		if sb.Len() > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteString(outbound.Tag())
-		sb.WriteString("=")
-		history := g.history.LoadURLTestHistory(RealTag(outbound, network))
-		if history == nil {
-			sb.WriteString("-")
+		if g.history.LoadURLTestHistory(RealTag(outbound, network)) == nil {
+			deadTags = append(deadTags, outbound.Tag())
 		} else {
-			sb.WriteString(strconv.FormatUint(uint64(history.Delay), 10))
-			sb.WriteString("ms")
+			aliveCount++
 		}
 	}
-	return sb.String()
+	summary := "alive " + strconv.Itoa(aliveCount) + "/" + strconv.Itoa(len(g.outbounds))
+	if len(deadTags) > 0 {
+		summary += ", dead: " + strings.Join(deadTags, ", ")
+	}
+	return summary
 }
 
 func (g *URLTestGroup) effectiveDelay(detour adapter.Outbound, delay uint16) uint16 {
