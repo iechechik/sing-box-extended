@@ -477,6 +477,51 @@ index 047c96c8..d0147728 100644
  }
  
  func (h *httpConn) writeFlush(p []byte) (n int, err error) {
+diff --git a/transport/wireguard/device_stack_gonet.go b/transport/wireguard/device_stack_gonet.go
+index c0421b05..b4c22f11 100644
+--- a/transport/wireguard/device_stack_gonet.go
++++ b/transport/wireguard/device_stack_gonet.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"syscall"
+ 
+ 	"github.com/sagernet/gvisor/pkg/tcpip"
+ 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
+@@ -63,7 +64,7 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr
+ 			Op:   "connect",
+ 			Net:  "tcp",
+ 			Addr: M.SocksaddrFromNetIP(netip.AddrPortFrom(tun.AddrFromAddress(remoteAddr.Addr), remoteAddr.Port)).TCPAddr(),
+-			Err:  errors.New(err.String()),
++			Err:  dialError(err),
+ 		}
+ 	}
+ 
+@@ -72,3 +73,23 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr
+ 
+ 	return gonet.NewTCPConn(&wq, ep), nil
+ }
++
++// sing-box-extended: gVisor errors are plain strings, so net.OpError cannot tell
++// a timeout from any other failure and sing-box treats an unreachable destination
++// as a dead outbound (E.IsClosedOrCanceled is false -> url-test history deleted
++// and the group switches away). Return the matching errno instead.
++func dialError(err tcpip.Error) error {
++	switch err.(type) {
++	case *tcpip.ErrTimeout:
++		return syscall.ETIMEDOUT
++	case *tcpip.ErrConnectionRefused:
++		return syscall.ECONNREFUSED
++	case *tcpip.ErrConnectionReset:
++		return syscall.ECONNRESET
++	case *tcpip.ErrHostUnreachable:
++		return syscall.EHOSTUNREACH
++	case *tcpip.ErrNetworkUnreachable:
++		return syscall.ENETUNREACH
++	}
++	return errors.New(err.String())
++}
 
 diff --git a/vendor-utls/conn.go.orig b/vendor-utls/conn.go
 index 1bb40f7e..68ee6d6a 100644
