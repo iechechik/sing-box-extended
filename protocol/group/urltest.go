@@ -256,7 +256,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
+	if urltest.IsPathDeadDialError(err) {
 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
 		if s.group.performUpdateCheck("dial failure") {
 			s.group.history.NotifyUpdated()
@@ -279,7 +279,7 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
+	if urltest.IsPathDeadDialError(err) {
 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
 		if s.group.performUpdateCheck("dial failure") {
 			s.group.history.NotifyUpdated()

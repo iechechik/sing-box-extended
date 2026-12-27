@@ -29,10 +29,10 @@
    - в раунде до 16 параллельных замеров (`WithConcurrencyNum[any](16)` вместо 10) — чтобы за один проход проверялись все outbound'ы групп с >10 участниками;
    - внеплановая проба outbound не используется: поведение при ошибке дозвона как в апстриме (удаление истории и пересчёт).
 
-6. **WireGuard/AWG: ошибки connect из gVisor теперь отдаются как errno** (`transport/wireguard/device_stack_gonet.go`):
-   - gVisor-ошибки (`*tcpip.ErrTimeout`, `ErrConnectionRefused`, `ErrConnectionReset`, `ErrHostUnreachable`, `ErrNetworkUnreachable`) маппятся в соответствующие `syscall.Errno`  вместо `errors.New(err.String())`; у `net.OpError` снова работают `Timeout()`/`Temporary()`; 
-   - следствие: таймаут дозвона через wireguard/awg к недостижимой цели распознаётся  `E.IsClosedOrCanceled(err)` → `deleteURLTestHistory()`/`performUpdateCheck()` не стирают историю outbound'а; раньше одна недостижимая цель «убивала» awg и переключала группу.                                
-                                                           
+6. **URLTest: ошибки дозвона не должны «убивать» outbound** (`transport/wireguard/device_stack_gonet.go`, `protocol/group/urltest.go`, `route/conn.go`, `common/urltest/dialerror_unix.go`, `common/urltest/dialerror_other.go`):
+   - **gVisor → errno**: ошибки connect из gVisor-стека wireguard/awg (`*tcpip.ErrTimeout`, `ErrConnectionRefused`, `ErrConnectionReset`, `ErrHostUnreachable`, `ErrNetworkUnreachable`) маппятся в соответствующие `syscall.Errno` вместо `errors.New(err.String())`; у `net.OpError` снова работают `Timeout()`/`Temporary()`, и таймаут дозвона к недостижимой цели распознаётся `E.IsClosedOrCanceled(err)` → история outbound'а не стирается;
+   - **dead-path только по-настоящему мёртвый путь**: в `URLTest.DialContext`/`ListenPacket` и `route/conn.go:deleteURLTestHistory` вместо `!E.IsClosedOrCanceled(err)` используется `urltest.IsPathDeadDialError(err)` (`common/urltest/dialerror_unix.go`): история удаляется только для `EHOSTUNREACH`/`ENETUNREACH`/`EHOSTDOWN`/`ENETDOWN`; `ECONNREFUSED`/`ECONNRESET`/timeout/cancel — нет (раньше одна цель, ответившая RST, стирала историю выбранного outbound и вызывала пересчёт/переключение группы, например awg → другой узел); на `!unix` — прежнее поведение (`dialerror_other.go`).
+
 ## Инструменты
 
 В папке `tools/` находятся скрипты для развертывания и обновления:
