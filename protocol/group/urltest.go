@@ -281,7 +281,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 			s.group.history.NotifyUpdated()
 		}
 	} else {
-		s.group.noteDialFailure(outbound, N.NetworkName(network), err)
+		s.group.noteDialFailure(ctx, outbound, N.NetworkName(network), err)
 	}
 	return nil, err
 }
@@ -307,7 +307,7 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 			s.group.history.NotifyUpdated()
 		}
 	} else {
-		s.group.noteDialFailure(outbound, N.NetworkUDP, err)
+		s.group.noteDialFailure(ctx, outbound, N.NetworkUDP, err)
 	}
 	return nil, err
 }
@@ -456,8 +456,10 @@ func (g *URLTestGroup) noteDialSuccess(tag string) {
 // адрес назначения. Не удаляем историю сразу, а после порога ошибок подряд за
 // короткое окно (и не чаще cooldown'а) запускаем одиночную пробу outbound'а;
 // только её провал считается смертью outbound'а.
-func (g *URLTestGroup) noteDialFailure(outbound adapter.Outbound, network string, dialErr error) {
-	if E.IsClosedOrCanceled(dialErr) {
+func (g *URLTestGroup) noteDialFailure(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) {
+	// Отмена/дедлайн самого вызывающего — не вина outbound'а; таймаут connect'а
+	// outbound'а (и EOF) при живом ctx — настоящий отказ.
+	if ctx.Err() != nil || E.IsCanceled(dialErr) {
 		return
 	}
 	tag := outbound.Tag()
@@ -725,7 +727,9 @@ type urlTestBatch struct {
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
-	result := urlTestOutbounds(ctx, ctx, outboundManager, history, logger, outbounds, link, interval, force)
+	// Селекторный путь: дедлайн запроса ограничивает только ответ (снимок), пробы
+	// дозавершаются в фоне под своим 15-секундным таймаутом.
+	result := urlTestOutbounds(ctx, context.WithoutCancel(ctx), outboundManager, history, logger, outbounds, link, interval, force)
 	history.NotifyUpdated()
 	return result
 }
@@ -829,7 +833,11 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			})), link, interval, force)
 		default:
 			history := b.history.LoadURLTestHistory(tag)
-			if !force && history != nil && time.Since(history.Time) < interval {
+			// Плановая проверка: пропускаем только замер, сделанный меньше половины
+			// интервала назад. С прежним порогом == interval тик и «свежесть» попадали
+			// на одну границу (проба завершается на несколько секунд позже старта
+			// раунда) и часть outbound'ов пропускалась через раунд (~10 мин).
+			if !force && history != nil && time.Since(history.Time) < interval/2 {
 				continue
 			}
 			b.checked[tag] = true
@@ -852,6 +860,10 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					delay, testErr = b.runProbe(link, detour)
 				}
 				if testErr != nil {
+					if b.probeCtx.Err() != nil {
+						// отмена/дедлайн контекста проб — не вина outbound'а
+						return nil, nil
+					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testErr)
 					b.access.Lock()
 					b.failed[tag] = true
@@ -863,9 +875,18 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					b.access.Unlock()
 					return nil, nil
 				}
-				// Выброс относительно прошлого замера: перемерить один раз, взять минимум.
-				if prev != nil && prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
+				// Перемер один раз, берём минимум: на холодном старте (истории нет —
+				// одиночный всплеск не должен стать единственным замером на весь
+				// интервал) и при выбросе > 2× прошлого значения.
+				remeasure := false
+				if prev == nil {
+					remeasure = true
+					b.logger.Debug("outbound ", tag, " first delay ", delay, "ms, re-measure")
+				} else if prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
+					remeasure = true
 					b.logger.Debug("outbound ", tag, " delay spike: ", delay, "ms (prev ", prev.Delay, "ms), re-measure")
+				}
+				if remeasure {
 					if again, againErr := b.runProbe(link, detour); againErr == nil && again < delay {
 						delay = again
 					}
