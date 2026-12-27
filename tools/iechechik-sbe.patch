@@ -63,6 +63,59 @@ index d9db122c..b62a26c0 100644
  func (c *realityConnWrapper) ReaderReplaceable() bool {
  	return true
  }
+diff --git a/common/urltest/dialerror_other.go b/common/urltest/dialerror_other.go
+new file mode 100644
+index 00000000..d1437e8f
+--- /dev/null
++++ b/common/urltest/dialerror_other.go
+@@ -0,0 +1,14 @@
++//go:build !unix
++
++package urltest
++
++import (
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// IsPathDeadDialError reports whether a dial error indicates that the outbound
++// path itself is dead, so the URLTest history of the outbound should be dropped
++// and the group should re-evaluate its selection.
++func IsPathDeadDialError(err error) bool {
++	return err != nil && !E.IsClosedOrCanceled(err)
++}
+diff --git a/common/urltest/dialerror_unix.go b/common/urltest/dialerror_unix.go
+new file mode 100644
+index 00000000..f8020928
+--- /dev/null
++++ b/common/urltest/dialerror_unix.go
+@@ -0,0 +1,27 @@
++//go:build unix
++
++package urltest
++
++import (
++	"errors"
++	"syscall"
++
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// IsPathDeadDialError reports whether a dial error indicates that the outbound
++// path itself is dead, so the URLTest history of the outbound should be dropped
++// and the group should re-evaluate its selection.
++//
++// Errors that only describe the destination (connection refused, reset, ...)
++// happen while the path is alive and must keep the outbound's history intact:
++// one refused target must not fail over a working outbound.
++func IsPathDeadDialError(err error) bool {
++	if err == nil || E.IsClosedOrCanceled(err) {
++		return false
++	}
++	return errors.Is(err, syscall.EHOSTUNREACH) ||
++		errors.Is(err, syscall.ENETUNREACH) ||
++		errors.Is(err, syscall.EHOSTDOWN) ||
++		errors.Is(err, syscall.ENETDOWN)
++}
 diff --git a/go.mod b/go.mod
 index 2557ec33..88e6a481 100644
 --- a/go.mod
@@ -110,7 +163,7 @@ index 7f8446da..cb1299fc 100644
  
  type FallbackOutboundOptions struct {
 diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
-index d79cf424..ea3e5435 100644
+index d79cf424..08958130 100644
 --- a/protocol/group/urltest.go
 +++ b/protocol/group/urltest.go
 @@ -6,6 +6,8 @@ import (
@@ -171,9 +224,12 @@ index d79cf424..ea3e5435 100644
  		s.group.history.NotifyUpdated()
  	}
  }
-@@ -239,7 +258,9 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
+@@ -237,9 +256,11 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
+ 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
+ 	}
  	s.logger.ErrorContext(ctx, err)
- 	if !E.IsClosedOrCanceled(err) {
+-	if !E.IsClosedOrCanceled(err) {
++	if urltest.IsPathDeadDialError(err) {
  		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
 -		s.PerformUpdateCheck()
 +		if s.group.performUpdateCheck("dial failure") {
@@ -182,9 +238,12 @@ index d79cf424..ea3e5435 100644
  	}
  	return nil, err
  }
-@@ -260,7 +281,9 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
+@@ -258,9 +279,11 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
+ 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
+ 	}
  	s.logger.ErrorContext(ctx, err)
- 	if !E.IsClosedOrCanceled(err) {
+-	if !E.IsClosedOrCanceled(err) {
++	if urltest.IsPathDeadDialError(err) {
  		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
 -		s.PerformUpdateCheck()
 +		if s.group.performUpdateCheck("dial failure") {
@@ -412,6 +471,19 @@ index c08c2388..6fc0c5da 100644
 @@ -1 +1 @@
 -with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_manager,with_admin_panel,with_masque,with_mtproxy,with_ccm,with_ocm,with_trusttunnel,with_call,with_sudoku,with_naive_outbound,with_musl,badlinkname,tfogo_checklinkname0
 +with_gvisor,with_quic,with_wireguard,with_utls,with_acme,with_clash_api,with_masque,with_trusttunnel,with_sudoku,with_musl,badlinkname,tfogo_checklinkname0,with_profiler
+diff --git a/route/conn.go b/route/conn.go
+index 1f0b9773..bf41a01a 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -288,7 +288,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
+ }
+ 
+ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
+-	if E.IsClosedOrCanceled(err) {
++	if !urltest.IsPathDeadDialError(err) {
+ 		return
+ 	}
+ 	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
 diff --git a/transport/trusttunnel/protocol.go b/transport/trusttunnel/protocol.go
 index 047c96c8..d0147728 100644
 --- a/transport/trusttunnel/protocol.go
