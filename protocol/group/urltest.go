@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	urlTestRetryDelay  = 1500 * time.Millisecond
+	urlTestRetryDelay = 1500 * time.Millisecond
 	// Разброс (jitter) момента запуска плановых проверок: разные группы не должны
 	// идти залпом в одну и ту же секунду по тем же VPS.
 	// Размер джиттера = 0.5 c на участника группы, но не больше 10 c.
@@ -40,6 +40,11 @@ const (
 	// Если новый замер больше чем вдвое от прошлого значения — это, скорее всего,
 	// всплеск (очередь/CPU): перемеряем один раз и берём минимум.
 	urlTestSpikeFactor = 2
+	// Серия ошибок дозвона по outbound'у (не dead-path): порог, окно и cooldown
+	// одиночной пробы, прежде чем считать outbound мёртвым.
+	urlTestDialFailThreshold = 3
+	urlTestDialFailWindow    = 15 * time.Second
+	urlTestDialFailCooldown  = 30 * time.Second
 )
 
 func RegisterURLTest(registry *outbound.Registry) {
@@ -266,6 +271,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	}
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
+		s.group.noteDialSuccess(outbound.Tag())
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
@@ -274,6 +280,8 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		if s.group.performUpdateCheck("dial failure") {
 			s.group.history.NotifyUpdated()
 		}
+	} else {
+		s.group.noteDialFailure(outbound, N.NetworkName(network), err)
 	}
 	return nil, err
 }
@@ -289,6 +297,7 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	}
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
+		s.group.noteDialSuccess(outbound.Tag())
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
@@ -297,6 +306,8 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		if s.group.performUpdateCheck("dial failure") {
 			s.group.history.NotifyUpdated()
 		}
+	} else {
+		s.group.noteDialFailure(outbound, N.NetworkUDP, err)
 	}
 	return nil, err
 }
@@ -385,6 +396,14 @@ type URLTestGroup struct {
 	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 	penalties                    map[string]uint16
+	dialAccess                   sync.Mutex
+	dialFails                    map[string]*urlTestDialFailure
+}
+
+type urlTestDialFailure struct {
+	count     int
+	since     time.Time
+	lastProbe time.Time
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool, penalties map[string]uint16) (*URLTestGroup, error) {
@@ -419,7 +438,68 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
 		penalties:                    penalties,
+		dialFails:                    make(map[string]*urlTestDialFailure),
 	}, nil
+}
+
+// noteDialSuccess — успешный дозвон сбрасывает счётчик ошибок outbound'а.
+func (g *URLTestGroup) noteDialSuccess(tag string) {
+	g.dialAccess.Lock()
+	if _, loaded := g.dialFails[tag]; loaded {
+		delete(g.dialFails, tag)
+	}
+	g.dialAccess.Unlock()
+}
+
+// noteDialFailure — учёт ошибки дозвона, не являющейся dead-path (timeout,
+// refused, reset, EOF...): в такой ошибке может быть виноват и один конкретный
+// адрес назначения. Не удаляем историю сразу, а после порога ошибок подряд за
+// короткое окно (и не чаще cooldown'а) запускаем одиночную пробу outbound'а;
+// только её провал считается смертью outbound'а.
+func (g *URLTestGroup) noteDialFailure(outbound adapter.Outbound, network string, dialErr error) {
+	if E.IsClosedOrCanceled(dialErr) {
+		return
+	}
+	tag := outbound.Tag()
+	now := time.Now()
+	g.dialAccess.Lock()
+	if g.dialFails == nil {
+		g.dialFails = make(map[string]*urlTestDialFailure)
+	}
+	state := g.dialFails[tag]
+	if state == nil || now.Sub(state.since) > urlTestDialFailWindow {
+		state = &urlTestDialFailure{since: now}
+		g.dialFails[tag] = state
+	}
+	state.count++
+	if state.count < urlTestDialFailThreshold || (!state.lastProbe.IsZero() && now.Sub(state.lastProbe) < urlTestDialFailCooldown) {
+		g.dialAccess.Unlock()
+		return
+	}
+	state.count = 0
+	state.since = now
+	state.lastProbe = now
+	g.dialAccess.Unlock()
+	g.logger.Debug("outbound ", tag, " dial failures (", dialErr, "), probing")
+	go g.probeDeadCandidate(outbound, RealTag(outbound, network))
+}
+
+// probeDeadCandidate — одиночная проба outbound'а после серии ошибок дозвона:
+// успех сбрасывает счётчик, провал — outbound считается мёртвым (история
+// удаляется, группа перепроверяется).
+func (g *URLTestGroup) probeDeadCandidate(outbound adapter.Outbound, historyTag string) {
+	probeCtx, cancel := context.WithTimeout(g.ctx, C.TCPTimeout)
+	defer cancel()
+	_, err := urltest.URLTest(probeCtx, g.link, outbound)
+	if err == nil {
+		g.noteDialSuccess(outbound.Tag())
+		return
+	}
+	g.logger.Debug("outbound ", outbound.Tag(), " probe failed after dial failures: ", err)
+	g.history.DeleteURLTestHistory(historyTag)
+	if g.performUpdateCheck("dial failure") {
+		g.history.NotifyUpdated()
+	}
 }
 
 func (g *URLTestGroup) PostStart() {
@@ -600,9 +680,13 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		close(done)
 		g.checkAccess.Unlock()
 	}()
-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
+	result := urlTestOutbounds(ctx, g.ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
 	if ctx.Err() == nil {
-		g.performUpdateCheck("scheduled check")
+		reason := "scheduled check"
+		if force {
+			reason = "forced check"
+		}
+		g.performUpdateCheck(reason)
 	}
 	g.history.NotifyUpdated()
 	return result, nil
@@ -636,28 +720,31 @@ type urlTestBatch struct {
 	groups   []adapter.OutboundGroup
 	access   sync.Mutex
 	result   map[string]uint16
-	stored   map[string]*adapter.URLTestHistory
+	failed   map[string]bool
 	deleted  []string
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
-	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force)
+	result := urlTestOutbounds(ctx, ctx, outboundManager, history, logger, outbounds, link, interval, force)
 	history.NotifyUpdated()
 	return result
 }
 
-func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+// urlTestOutbounds: ctx — дедлайн ответа (может отмениться), probeCtx — время жизни
+// группы/сервиса: пробы не рвутся при отмене запроса, но прекращаются при остановке
+// группы или sing-box (для групп — g.ctx).
+func urlTestOutbounds(ctx context.Context, probeCtx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](16))
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
-		probeCtx: context.WithoutCancel(ctx),
+		probeCtx: probeCtx,
 		outbound: outboundManager,
 		history:  history,
 		logger:   logger,
 		batch:    b,
 		checked:  make(map[string]bool),
 		result:   make(map[string]uint16),
-		stored:   make(map[string]*adapter.URLTestHistory),
+		failed:   make(map[string]bool),
 	}
 	testBatch.test(outbounds, link, interval, force)
 	finished := make(chan struct{})
@@ -665,10 +752,11 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 		defer close(finished)
 		b.Wait()
 		testBatch.access.Lock()
-		stored := maps.Clone(testBatch.stored)
 		deleted := append([]string(nil), testBatch.deleted...)
 		testBatch.access.Unlock()
-		history.UpdateURLTestHistory(stored, deleted)
+		if len(deleted) > 0 {
+			history.UpdateURLTestHistory(nil, deleted)
+		}
 		testBatch.access.Lock()
 		for _, outboundGroup := range testBatch.groups {
 			groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
@@ -687,6 +775,7 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 	// под своим таймаутом и допишут history, когда завершатся).
 	testBatch.access.Lock()
 	result := maps.Clone(testBatch.result)
+	failed := maps.Clone(testBatch.failed)
 	testBatch.access.Unlock()
 	for _, outboundGroup := range testBatch.groups {
 		if _, loaded := result[outboundGroup.Tag()]; loaded {
@@ -696,13 +785,17 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 			result[outboundGroup.Tag()] = groupHistory.Delay
 		}
 	}
-	// Кто не успел/не прошёл — подставляем последнее известное значение из истории
-	// (UI покажет прошлый замер вместо пустого места; если истории нет — не добавляем).
+	// Кто не успел к моменту снимка — подставляем последнее известное значение из
+	// истории (UI покажет прошлый замер вместо пустого места; если истории нет — не
+	// добавляем). Упавшие пробы (после retry) не маскируем: они пусть остаются пустыми.
 	for _, detour := range outbounds {
 		if _, isGroup := detour.(adapter.OutboundGroup); isGroup {
 			continue
 		}
 		tag := detour.Tag()
+		if failed[tag] {
+			continue
+		}
 		if _, loaded := result[tag]; loaded {
 			continue
 		}
@@ -741,43 +834,53 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			}
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
+				prev := b.history.LoadURLTestHistory(tag)
 				delay, testErr := b.runProbe(link, detour)
-				if testErr != nil {
-					// Одна повторная попытка: одиночный сбой пробы (snell timeout и т.п.)
-					// не должен сразу помечать outbound мёртвым.
+				if testErr != nil && prev != nil && b.probeCtx.Err() == nil {
+					// Одна повторная попытка, но только для тех, кто был жив (есть
+					// история): одиночный сбой пробы (snell timeout и т.п.) не должен
+					// сразу помечать outbound мёртвым, а для уже мёртвого (без истории)
+					// второй 15-секундный заход бесполезен и только тянет раунд.
 					b.logger.Debug("outbound ", tag, " probe error: ", testErr, ", retry")
 					timer := time.NewTimer(urlTestRetryDelay)
 					select {
 					case <-timer.C:
 					case <-b.probeCtx.Done():
 						timer.Stop()
+						return nil, nil
 					}
 					delay, testErr = b.runProbe(link, detour)
 				}
 				if testErr != nil {
 					b.logger.Debug("outbound ", tag, " unavailable: ", testErr)
+					b.access.Lock()
+					b.failed[tag] = true
 					if !force {
 						// Историю удаляем только в плановой проверке; ручной (UI) тест
 						// состояние группы не меняет.
-						b.access.Lock()
 						b.deleted = append(b.deleted, tag)
-						b.access.Unlock()
 					}
+					b.access.Unlock()
 					return nil, nil
 				}
 				// Выброс относительно прошлого замера: перемерить один раз, взять минимум.
-				if prev := b.history.LoadURLTestHistory(tag); prev != nil && prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
+				if prev != nil && prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
 					b.logger.Debug("outbound ", tag, " delay spike: ", delay, "ms (prev ", prev.Delay, "ms), re-measure")
 					if again, againErr := b.runProbe(link, detour); againErr == nil && again < delay {
 						delay = again
 					}
 				}
 				b.logger.Debug("outbound ", tag, " available: ", delay, "ms")
+				// Успешный замер пишем в историю сразу, не дожидаясь конца батча
+				// (медленные пробы не должны задерживать свежие результаты).
+				b.history.UpdateURLTestHistory(map[string]*adapter.URLTestHistory{
+					tag: {
+						Time:  time.Now(),
+						Delay: delay,
+					},
+				}, nil)
+				b.history.NotifyUpdated()
 				b.access.Lock()
-				b.stored[tag] = &adapter.URLTestHistory{
-					Time:  time.Now(),
-					Delay: delay,
-				}
 				b.result[tag] = delay
 				b.access.Unlock()
 				return nil, nil

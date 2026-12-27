@@ -86,10 +86,15 @@ func dialError(err tcpip.Error) error {
 		return syscall.ECONNREFUSED
 	case *tcpip.ErrConnectionReset:
 		return syscall.ECONNRESET
-	case *tcpip.ErrHostUnreachable:
+	case *tcpip.ErrHostUnreachable, *tcpip.ErrNetworkUnreachable:
+		// ICMP host/network unreachable приходит от удалённой стороны: это ошибка
+		// назначения, а не мёртвого outbound'а (EHOSTUNREACH не в dead-path, см.
+		// common/urltest.IsPathDeadDialError).
 		return syscall.EHOSTUNREACH
-	case *tcpip.ErrNetworkUnreachable:
-		return syscall.ENETUNREACH
+	case *tcpip.ErrHostDown:
+		return syscall.EHOSTDOWN
+	case *tcpip.ErrNoNet:
+		return syscall.ENETDOWN
 	}
 	return errors.New(err.String())
 }
