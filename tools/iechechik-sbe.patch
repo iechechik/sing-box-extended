@@ -166,7 +166,7 @@ index 7f8446da..cb1299fc 100644
  
  type FallbackOutboundOptions struct {
 diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
-index d79cf424..25ee09ff 100644
+index d79cf424..0196fbc5 100644
 --- a/protocol/group/urltest.go
 +++ b/protocol/group/urltest.go
 @@ -4,8 +4,11 @@ import (
@@ -270,7 +270,7 @@ index d79cf424..25ee09ff 100644
 +			s.group.history.NotifyUpdated()
 +		}
 +	} else {
-+		s.group.noteDialFailure(outbound, N.NetworkName(network), err)
++		s.group.noteDialFailure(ctx, outbound, N.NetworkName(network), err)
  	}
  	return nil, err
  }
@@ -290,7 +290,7 @@ index d79cf424..25ee09ff 100644
 +			s.group.history.NotifyUpdated()
 +		}
 +	} else {
-+		s.group.noteDialFailure(outbound, N.NetworkUDP, err)
++		s.group.noteDialFailure(ctx, outbound, N.NetworkUDP, err)
  	}
  	return nil, err
  }
@@ -310,20 +310,20 @@ index d79cf424..25ee09ff 100644
 +	penalties                    map[string]uint16
 +	dialAccess                   sync.Mutex
 +	dialFails                    map[string]*urlTestDialFailure
-+}
-+
+ }
+ 
+-func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
 +type urlTestDialFailure struct {
 +	count     int
 +	since     time.Time
 +	lastProbe time.Time
- }
- 
--func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
++}
++
 +func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool, penalties map[string]uint16) (*URLTestGroup, error) {
  	if interval == 0 {
  		interval = C.DefaultURLTestInterval
  	}
-@@ -379,15 +437,101 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
+@@ -379,15 +437,103 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
  		pause:                        service.FromContext[pause.Manager](ctx),
  		interruptGroup:               interrupt.NewGroup(),
  		interruptExternalConnections: interruptExternalConnections,
@@ -346,8 +346,10 @@ index d79cf424..25ee09ff 100644
 +// адрес назначения. Не удаляем историю сразу, а после порога ошибок подряд за
 +// короткое окно (и не чаще cooldown'а) запускаем одиночную пробу outbound'а;
 +// только её провал считается смертью outbound'а.
-+func (g *URLTestGroup) noteDialFailure(outbound adapter.Outbound, network string, dialErr error) {
-+	if E.IsClosedOrCanceled(dialErr) {
++func (g *URLTestGroup) noteDialFailure(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) {
++	// Отмена/дедлайн самого вызывающего — не вина outbound'а; таймаут connect'а
++	// outbound'а (и EOF) при живом ctx — настоящий отказ.
++	if ctx.Err() != nil || E.IsCanceled(dialErr) {
 +		return
 +	}
 +	tag := outbound.Tag()
@@ -426,7 +428,7 @@ index d79cf424..25ee09ff 100644
  }
  
  func (g *URLTestGroup) Touch() {
-@@ -426,8 +570,6 @@ func (g *URLTestGroup) Close() error {
+@@ -426,8 +572,6 @@ func (g *URLTestGroup) Close() error {
  }
  
  func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
@@ -435,7 +437,7 @@ index d79cf424..25ee09ff 100644
  	var selectedOutbound adapter.Outbound
  	switch network {
  	case N.NetworkTCP:
-@@ -435,12 +577,10 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+@@ -435,12 +579,10 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
  	case N.NetworkUDP:
  		selectedOutbound = g.selectedOutboundUDP.Load()
  	}
@@ -452,7 +454,7 @@ index d79cf424..25ee09ff 100644
  	for _, detour := range g.outbounds {
  		if !common.Contains(detour.Network(), network) {
  			continue
-@@ -449,12 +589,13 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+@@ -449,12 +591,13 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
  		if history == nil {
  			continue
  		}
@@ -470,7 +472,7 @@ index d79cf424..25ee09ff 100644
  		for _, detour := range g.outbounds {
  			if !common.Contains(detour.Network(), network) {
  				continue
-@@ -463,7 +604,20 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+@@ -463,7 +606,20 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
  		}
  		return nil, false
  	}
@@ -492,7 +494,7 @@ index d79cf424..25ee09ff 100644
  }
  
  func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
-@@ -488,7 +642,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
+@@ -488,7 +644,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
  			g.access.Unlock()
  			return
  		}
@@ -501,15 +503,12 @@ index d79cf424..25ee09ff 100644
  	}
  }
  
-@@ -501,18 +655,55 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
+@@ -501,18 +657,55 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
  }
  
  func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
 -	if g.checking.Swap(true) {
 -		return make(map[string]uint16), nil
--	}
--	defer g.checking.Store(false)
--	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
 +	g.checkAccess.Lock()
 +	if g.checking.Load() {
 +		wait := g.checkDone
@@ -523,7 +522,9 @@ index d79cf424..25ee09ff 100644
 +			}
 +		}
 +		return g.currentDelays(), nil
-+	}
+ 	}
+-	defer g.checking.Store(false)
+-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
 +	g.checking.Store(true)
 +	done := make(chan struct{})
 +	g.checkDone = done
@@ -563,7 +564,7 @@ index d79cf424..25ee09ff 100644
  type urlTestResult struct {
  	delay uint16
  	err   error
-@@ -520,6 +711,7 @@ type urlTestResult struct {
+@@ -520,6 +713,7 @@ type urlTestResult struct {
  
  type urlTestBatch struct {
  	ctx      context.Context
@@ -571,7 +572,7 @@ index d79cf424..25ee09ff 100644
  	outbound adapter.OutboundManager
  	history  *urltest.HistoryStorage
  	logger   log.Logger
-@@ -528,38 +720,90 @@ type urlTestBatch struct {
+@@ -528,38 +722,92 @@ type urlTestBatch struct {
  	groups   []adapter.OutboundGroup
  	access   sync.Mutex
  	result   map[string]uint16
@@ -582,7 +583,9 @@ index d79cf424..25ee09ff 100644
  
  func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
 -	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force)
-+	result := urlTestOutbounds(ctx, ctx, outboundManager, history, logger, outbounds, link, interval, force)
++	// Селекторный путь: дедлайн запроса ограничивает только ответ (снимок), пробы
++	// дозавершаются в фоне под своим 15-секундным таймаутом.
++	result := urlTestOutbounds(ctx, context.WithoutCancel(ctx), outboundManager, history, logger, outbounds, link, interval, force)
  	history.NotifyUpdated()
  	return result
  }
@@ -673,7 +676,7 @@ index d79cf424..25ee09ff 100644
  }
  
  func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval time.Duration, force bool) {
-@@ -570,15 +814,12 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
+@@ -570,15 +818,12 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
  		}
  		switch nested := detour.(type) {
  		case *URLTest:
@@ -693,7 +696,17 @@ index d79cf424..25ee09ff 100644
  		case adapter.OutboundGroup:
  			b.checked[tag] = true
  			b.groups = append(b.groups, nested)
-@@ -593,68 +834,178 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
+@@ -588,73 +833,200 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
+ 			})), link, interval, force)
+ 		default:
+ 			history := b.history.LoadURLTestHistory(tag)
+-			if !force && history != nil && time.Since(history.Time) < interval {
++			// Плановая проверка: пропускаем только замер, сделанный меньше половины
++			// интервала назад. С прежним порогом == interval тик и «свежесть» попадали
++			// на одну границу (проба завершается на несколько секунд позже старта
++			// раунда) и часть outbound'ов пропускалась через раунд (~10 мин).
++			if !force && history != nil && time.Since(history.Time) < interval/2 {
+ 				continue
  			}
  			b.checked[tag] = true
  			b.batch.Go(tag, func() (any, error) {
@@ -709,9 +722,6 @@ index d79cf424..25ee09ff 100644
 -				case testResult = <-testChan:
 -				case <-testCtx.Done():
 -					testResult.err = testCtx.Err()
--				}
--				if testResult.err != nil {
--					if b.ctx.Err() != nil {
 +				prev := b.history.LoadURLTestHistory(tag)
 +				delay, testErr := b.runProbe(link, detour)
 +				if testErr != nil && prev != nil && b.probeCtx.Err() == nil {
@@ -725,6 +735,15 @@ index d79cf424..25ee09ff 100644
 +					case <-timer.C:
 +					case <-b.probeCtx.Done():
 +						timer.Stop()
++						return nil, nil
++					}
++					delay, testErr = b.runProbe(link, detour)
+ 				}
+-				if testResult.err != nil {
+-					if b.ctx.Err() != nil {
++				if testErr != nil {
++					if b.probeCtx.Err() != nil {
++						// отмена/дедлайн контекста проб — не вина outbound'а
  						return nil, nil
  					}
 -					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
@@ -733,9 +752,6 @@ index d79cf424..25ee09ff 100644
 -					b.access.Unlock()
 -				} else {
 -					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
-+					delay, testErr = b.runProbe(link, detour)
-+				}
-+				if testErr != nil {
 +					b.logger.Debug("outbound ", tag, " unavailable: ", testErr)
  					b.access.Lock()
 -					b.stored[tag] = &adapter.URLTestHistory{
@@ -751,9 +767,18 @@ index d79cf424..25ee09ff 100644
  					b.access.Unlock()
 +					return nil, nil
 +				}
-+				// Выброс относительно прошлого замера: перемерить один раз, взять минимум.
-+				if prev != nil && prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
++				// Перемер один раз, берём минимум: на холодном старте (истории нет —
++				// одиночный всплеск не должен стать единственным замером на весь
++				// интервал) и при выбросе > 2× прошлого значения.
++				remeasure := false
++				if prev == nil {
++					remeasure = true
++					b.logger.Debug("outbound ", tag, " first delay ", delay, "ms, re-measure")
++				} else if prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
++					remeasure = true
 +					b.logger.Debug("outbound ", tag, " delay spike: ", delay, "ms (prev ", prev.Delay, "ms), re-measure")
++				}
++				if remeasure {
 +					if again, againErr := b.runProbe(link, detour); againErr == nil && again < delay {
 +						delay = again
 +					}
