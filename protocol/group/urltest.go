@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"regexp"
 	"strconv"
@@ -27,6 +28,18 @@ import (
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
+)
+
+const (
+	urlTestRetryDelay  = 1500 * time.Millisecond
+	// Разброс (jitter) момента запуска плановых проверок: разные группы не должны
+	// идти залпом в одну и ту же секунду по тем же VPS.
+	// Размер джиттера = 0.5 c на участника группы, но не больше 10 c.
+	urlTestJitterPerMember = 500 * time.Millisecond
+	urlTestCheckJitterMax  = 10 * time.Second
+	// Если новый замер больше чем вдвое от прошлого значения — это, скорее всего,
+	// всплеск (очередь/CPU): перемеряем один раз и берём минимум.
+	urlTestSpikeFactor = 2
 )
 
 func RegisterURLTest(registry *outbound.Registry) {
@@ -358,6 +371,8 @@ type URLTestGroup struct {
 	idleTimeout                  time.Duration
 	history                      *urltest.HistoryStorage
 	checking                     atomic.Bool
+	checkDone                    chan struct{}
+	checkAccess                  sync.Mutex
 	selectedOutboundTCP          common.TypedValue[adapter.Outbound]
 	selectedOutboundUDP          common.TypedValue[adapter.Outbound]
 	interruptGroup               *interrupt.Group
@@ -412,7 +427,31 @@ func (g *URLTestGroup) PostStart() {
 	defer g.access.Unlock()
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
-	go g.CheckOutbounds(g.ctx, false)
+	go g.jitteredCheck(g.close)
+}
+
+// checkJitter — максимум случайной задержки перед плановой проверкой:
+// 0.5 c на участника группы, но не больше 10 c.
+func (g *URLTestGroup) checkJitter() time.Duration {
+	jitter := time.Duration(len(g.outbounds)) * urlTestJitterPerMember
+	if jitter > urlTestCheckJitterMax {
+		jitter = urlTestCheckJitterMax
+	}
+	return jitter
+}
+
+// jitteredCheck — плановая (не UI) проверка с случайной задержкой 0..checkJitter.
+func (g *URLTestGroup) jitteredCheck(closeChan <-chan struct{}) {
+	if jitter := g.checkJitter(); jitter > 0 {
+		timer := time.NewTimer(time.Duration(rand.Int64N(int64(jitter))))
+		select {
+		case <-timer.C:
+		case <-closeChan:
+			timer.Stop()
+			return
+		}
+	}
+	g.CheckOutbounds(g.ctx, false)
 }
 
 func (g *URLTestGroup) Touch() {
@@ -523,7 +562,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
 			g.access.Unlock()
 			return
 		}
-		g.CheckOutbounds(g.ctx, false)
+		g.jitteredCheck(closeChan)
 	}
 }
 
@@ -536,16 +575,49 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
 }
 
 func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
-	if g.checking.Swap(true) {
-		return make(map[string]uint16), nil
+	g.checkAccess.Lock()
+	if g.checking.Load() {
+		wait := g.checkDone
+		g.checkAccess.Unlock()
+		// Проверка уже идёт (scheduled или чужой запрос): не отдаём пустую карту,
+		// ждём её завершения и возвращаем актуальные замеры из истории.
+		if wait != nil {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+			}
+		}
+		return g.currentDelays(), nil
 	}
-	defer g.checking.Store(false)
+	g.checking.Store(true)
+	done := make(chan struct{})
+	g.checkDone = done
+	g.checkAccess.Unlock()
+	defer func() {
+		g.checkAccess.Lock()
+		g.checking.Store(false)
+		g.checkDone = nil
+		close(done)
+		g.checkAccess.Unlock()
+	}()
 	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
 	if ctx.Err() == nil {
 		g.performUpdateCheck("scheduled check")
 	}
 	g.history.NotifyUpdated()
 	return result, nil
+}
+
+// currentDelays — текущие замеры группы из истории (для ответа, когда проверка уже идёт).
+func (g *URLTestGroup) currentDelays() map[string]uint16 {
+	result := make(map[string]uint16)
+	for _, detour := range g.outbounds {
+		history := g.history.LoadURLTestHistory(RealTag(detour, N.NetworkTCP))
+		if history != nil {
+			result[detour.Tag()] = history.Delay
+		}
+	}
+	return result
 }
 
 type urlTestResult struct {
@@ -555,6 +627,7 @@ type urlTestResult struct {
 
 type urlTestBatch struct {
 	ctx      context.Context
+	probeCtx context.Context
 	outbound adapter.OutboundManager
 	history  *urltest.HistoryStorage
 	logger   log.Logger
@@ -577,6 +650,7 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](16))
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
+		probeCtx: context.WithoutCancel(ctx),
 		outbound: outboundManager,
 		history:  history,
 		logger:   logger,
@@ -586,15 +660,57 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 		stored:   make(map[string]*adapter.URLTestHistory),
 	}
 	testBatch.test(outbounds, link, interval, force)
-	b.Wait()
-	history.UpdateURLTestHistory(testBatch.stored, testBatch.deleted)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		b.Wait()
+		testBatch.access.Lock()
+		stored := maps.Clone(testBatch.stored)
+		deleted := append([]string(nil), testBatch.deleted...)
+		testBatch.access.Unlock()
+		history.UpdateURLTestHistory(stored, deleted)
+		testBatch.access.Lock()
+		for _, outboundGroup := range testBatch.groups {
+			groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
+			if groupHistory != nil {
+				testBatch.result[outboundGroup.Tag()] = groupHistory.Delay
+			}
+		}
+		testBatch.access.Unlock()
+		history.NotifyUpdated()
+	}()
+	select {
+	case <-finished:
+	case <-ctx.Done():
+	}
+	// Снимок: то, что успело замереть к этому моменту (пробы продолжают идти в фоне
+	// под своим таймаутом и допишут history, когда завершатся).
+	testBatch.access.Lock()
+	result := maps.Clone(testBatch.result)
+	testBatch.access.Unlock()
 	for _, outboundGroup := range testBatch.groups {
-		groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
-		if groupHistory != nil {
-			testBatch.result[outboundGroup.Tag()] = groupHistory.Delay
+		if _, loaded := result[outboundGroup.Tag()]; loaded {
+			continue
+		}
+		if groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP)); groupHistory != nil {
+			result[outboundGroup.Tag()] = groupHistory.Delay
 		}
 	}
-	return testBatch.result
+	// Кто не успел/не прошёл — подставляем последнее известное значение из истории
+	// (UI покажет прошлый замер вместо пустого места; если истории нет — не добавляем).
+	for _, detour := range outbounds {
+		if _, isGroup := detour.(adapter.OutboundGroup); isGroup {
+			continue
+		}
+		tag := detour.Tag()
+		if _, loaded := result[tag]; loaded {
+			continue
+		}
+		if historyEntry := history.LoadURLTestHistory(tag); historyEntry != nil {
+			result[tag] = historyEntry.Delay
+		}
+	}
+	return result
 }
 
 func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval time.Duration, force bool) {
@@ -605,15 +721,12 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 		}
 		switch nested := detour.(type) {
 		case *URLTest:
+			// Вложенная urltest-группа: пробуем её листья в этом же batch
+			// (b.checked дедуплицирует пересечения с внешними членами), значение
+			// самой группы возьмётся из истории после проб.
 			b.checked[tag] = true
 			b.groups = append(b.groups, nested)
-			b.batch.Go(tag, func() (any, error) {
-				nestedResult, _ := nested.group.urlTest(b.ctx, force)
-				b.access.Lock()
-				maps.Copy(b.result, nestedResult)
-				b.access.Unlock()
-				return nil, nil
-			})
+			b.test(nested.group.outbounds, nested.group.link, interval, force)
 		case adapter.OutboundGroup:
 			b.checked[tag] = true
 			b.groups = append(b.groups, nested)
@@ -628,41 +741,68 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			}
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
-				testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
-				defer cancel()
-				testChan := make(chan urlTestResult, 1)
-				go func() {
-					delay, testErr := urltest.URLTest(testCtx, link, detour)
-					testChan <- urlTestResult{delay, testErr}
-				}()
-				var testResult urlTestResult
-				select {
-				case testResult = <-testChan:
-				case <-testCtx.Done():
-					testResult.err = testCtx.Err()
-				}
-				if testResult.err != nil {
-					if b.ctx.Err() != nil {
-						return nil, nil
+				delay, testErr := b.runProbe(link, detour)
+				if testErr != nil {
+					// Одна повторная попытка: одиночный сбой пробы (snell timeout и т.п.)
+					// не должен сразу помечать outbound мёртвым.
+					b.logger.Debug("outbound ", tag, " probe error: ", testErr, ", retry")
+					timer := time.NewTimer(urlTestRetryDelay)
+					select {
+					case <-timer.C:
+					case <-b.probeCtx.Done():
+						timer.Stop()
 					}
-					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
-					b.access.Lock()
-					b.deleted = append(b.deleted, tag)
-					b.access.Unlock()
-				} else {
-					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
-					b.access.Lock()
-					b.stored[tag] = &adapter.URLTestHistory{
-						Time:  time.Now(),
-						Delay: testResult.delay,
-					}
-					b.result[tag] = testResult.delay
-					b.access.Unlock()
+					delay, testErr = b.runProbe(link, detour)
 				}
+				if testErr != nil {
+					b.logger.Debug("outbound ", tag, " unavailable: ", testErr)
+					if !force {
+						// Историю удаляем только в плановой проверке; ручной (UI) тест
+						// состояние группы не меняет.
+						b.access.Lock()
+						b.deleted = append(b.deleted, tag)
+						b.access.Unlock()
+					}
+					return nil, nil
+				}
+				// Выброс относительно прошлого замера: перемерить один раз, взять минимум.
+				if prev := b.history.LoadURLTestHistory(tag); prev != nil && prev.Delay > 0 && uint32(delay) > uint32(prev.Delay)*urlTestSpikeFactor {
+					b.logger.Debug("outbound ", tag, " delay spike: ", delay, "ms (prev ", prev.Delay, "ms), re-measure")
+					if again, againErr := b.runProbe(link, detour); againErr == nil && again < delay {
+						delay = again
+					}
+				}
+				b.logger.Debug("outbound ", tag, " available: ", delay, "ms")
+				b.access.Lock()
+				b.stored[tag] = &adapter.URLTestHistory{
+					Time:  time.Now(),
+					Delay: delay,
+				}
+				b.result[tag] = delay
+				b.access.Unlock()
 				return nil, nil
 			})
 		}
 	}
+}
+
+// runProbe — одна попытка пробы outbound'а (таймаут C.TCPTimeout, контекст не рвётся
+// при отмене запроса: пробы дозавершаются в фоне и обновляют history).
+func (b *urlTestBatch) runProbe(link string, detour adapter.Outbound) (uint16, error) {
+	testCtx, cancel := context.WithTimeout(b.probeCtx, C.TCPTimeout)
+	defer cancel()
+	testChan := make(chan urlTestResult, 1)
+	go func() {
+		delay, testErr := urltest.URLTest(testCtx, link, detour)
+		testChan <- urlTestResult{delay, testErr}
+	}()
+	var testResult urlTestResult
+	select {
+	case testResult = <-testChan:
+	case <-testCtx.Done():
+		testResult.err = testCtx.Err()
+	}
+	return testResult.delay, testResult.err
 }
 
 func (g *URLTestGroup) performUpdateCheck(reason string) bool {

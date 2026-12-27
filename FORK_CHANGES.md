@@ -33,6 +33,15 @@
    - **gVisor → errno**: ошибки connect из gVisor-стека wireguard/awg (`*tcpip.ErrTimeout`, `ErrConnectionRefused`, `ErrConnectionReset`, `ErrHostUnreachable`, `ErrNetworkUnreachable`) маппятся в соответствующие `syscall.Errno` вместо `errors.New(err.String())`; у `net.OpError` снова работают `Timeout()`/`Temporary()`, и таймаут дозвона к недостижимой цели распознаётся `E.IsClosedOrCanceled(err)` → история outbound'а не стирается;
    - **dead-path только по-настоящему мёртвый путь**: в `URLTest.DialContext`/`ListenPacket` и `route/conn.go:deleteURLTestHistory` вместо `!E.IsClosedOrCanceled(err)` используется `urltest.IsPathDeadDialError(err)` (`common/urltest/dialerror_unix.go`): история удаляется только для `EHOSTUNREACH`/`ENETUNREACH`/`EHOSTDOWN`/`ENETDOWN`; `ECONNREFUSED`/`ECONNRESET`/timeout/cancel — нет (раньше одна цель, ответившая RST, стирала историю выбранного outbound и вызывала пересчёт/переключение группы, например awg → другой узел); на `!unix` — прежнее поведение (`dialerror_other.go`).
 
+7. **URLTest: надёжные пробы и групповые проверки** (`protocol/group/urltest.go`):
+   - **ожидание идущей проверки**: `URLTestGroup.urlTest` при уже идущей проверке (scheduled или чужой запрос) не возвращает пустую карту, а ждёт её завершения (`checkDone`, с уважением к ctx) и отдаёт текущие замеры из истории (`currentDelays()`); поля `checkDone chan struct{}`, `checkAccess sync.Mutex`;
+   - **retry**: при ошибке пробы outbound'а — пауза `urlTestRetryDelay` (1.5 c) и вторая попытка; только вторая неудача считается недоступностью; history удаляется только в плановой проверке (`force=false`), ручной/UI-тест (`force=true`) замеры обновляет, но состояние группы не меняет;
+   - **partial-ответ на дедлайне**: пробы идут под `probeCtx = context.WithoutCancel(ctx)` (не рвутся при отмене запроса), таймаут попытки `C.TCPTimeout` (15 c); `urlTestOutbounds` ждёт `b.Wait()` или `ctx.Done()` и отдаёт снимок готового; незавершённые пробы дозавершаются в фоне и обновляют history (`UpdateURLTestHistory` + `NotifyUpdated` в горутине);
+   - **перемер выбросов**: если замер > 2× прошлого значения из истории (`urlTestSpikeFactor = 2`) — один дополнительный замер, берётся минимум (шум пробы односторонний: очередь/CPU; одиночные пробы давали 30–100 мс с выбросами до 400–850);
+   - **рекурсия вложенных urltest-групп**: в `urlTestBatch.test` член-`*URLTest` больше не запускает отдельный `nested.group.urlTest`/свой batch, а пробует свои листья в том же batch (`b.checked` дедуплицирует: у селектора `proxy_tun1` 23 члена, но 22 уникальных листа, а не 33 пробы); значение самой группы берётся из истории;
+   - **stale-fill**: в снимке ответа (в т.ч. на дедлайне) для отсутствующих листьев подставляется последнее значение из истории (если есть);
+   - **jitter плановых проверок**: `jitteredCheck` для `PostStart` и тика `loopCheck` — случайная задержка `min(10 c, 0.5 c × число участников группы)` перед `CheckOutbounds` (группы не бьют залпом по VPS); UI-путь (`/group/.../delay`, `RunOutbound`) идёт без джиттера.
+
 ## Инструменты
 
 В папке `tools/` находятся скрипты для развертывания и обновления:
