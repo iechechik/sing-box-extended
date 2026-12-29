@@ -1,1 +1,1 @@
-with_gvisor,with_quic,with_wireguard,with_utls,with_acme,with_clash_api,with_masque,with_trusttunnel,with_sudoku,with_musl,badlinkname,tfogo_checklinkname0,with_profiler
+with_gvisor,with_quic,with_wireguard,with_utls,with_acme,with_clash_api,with_masque,with_trusttunnel,with_sudoku,with_musl,badlinkname,tfogo_checklinkname0,with_profiler,with_urltest_ext

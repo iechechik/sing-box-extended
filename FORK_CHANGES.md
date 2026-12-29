@@ -60,6 +60,12 @@
    - убран вызов `PerformUpdateCheck()` после одиночной пробы — успешный замер по-прежнему пишется в историю (`StoreURLTestHistory`), но лидер не пересчитывается: «Test all»/клик по узлу в дашборде больше не перекидывают группы на шумных цифрах;
    - плановые проверки, dial-failure-логика и групповой тест `/group/<g>/delay` (меряет все листья разом и пересчитывает честно) не изменены; неиспользуемая функция `groupContains` удалена.
 
+10. **Рефакторинг URLTest под лёгкий мерж с апстримом** (`protocol/group/urltest.go` — только швы +24/−2 строки; новый `protocol/group/urltest_ext.go` под `//go:build with_urltest_ext`; `protocol/group/urltest_ext_stub.go` под `//go:build !with_urltest_ext`; тег `with_urltest_ext` добавлен в `release/DEFAULT_BUILD_TAGS_DOCKER`):
+   - вся форк-логика (jitter, Select с penalties/tolerance, batch с retry/stale-fill/спайк-перемером, dialFails/проба/страйки, performUpdateCheck с reason и notice-логом, currentDelays, describe*) перенесена в urltest_ext.go без изменения алгоритма (перенос дословный);
+   - в urltest.go остались только швы: поля `penalties` (URLTest) и `ext *urlTestExt` (URLTestGroup), строка в `NewURLTest`, attach `group.ext = newURLTestExt(...)` в `Start`, ранние делегирования в `Select`/`urlTest`/`performUpdateCheck`/`DialContext`/`ListenPacket`, `scheduledCheck` вместо прямого `CheckOutbounds` в `PostStart`/`loopCheck`, развилка в `URLTestOutbounds` по `urlTestExtEnabled`; сигнатура `NewURLTestGroup` снова как у автора;
+   - без тега `with_urltest_ext` собирается чистый upstream-алгоритм (файл-стаб);
+   - обновление с апстримом: `git fetch upstream && git merge upstream/extended`; конфликты возможны только на строках швов. После мержа посмотреть, что автор поменял в перекрытом коде: `git diff <старая-база> <новая-база> -- protocol/group/urltest.go common/urltest/urltest.go` — и осознанно перенести нужное в urltest_ext.go (просто так правки автора внутри перекрытых функций не применяются).
+
 
 ## Инструменты
 
