@@ -14,7 +14,7 @@ echo "=> Генерируем диффы для основного кода (с�
 git diff upstream/extended -- . \
   ':!*.orig' \
   ':!vendor-utls' ':!vendor-mieru' \
-  ':!tools' ':!FORK_CHANGES.md' ':!.github' \
+  ':!tools/iechechik-sbe.patch' ':!.github' \
   > "$OUT"
 
 echo "=> Добавляем дифф для vendor-utls/conn.go..."
