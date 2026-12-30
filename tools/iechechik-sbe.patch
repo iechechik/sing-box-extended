@@ -2196,10 +2196,10 @@ index 00000000..a0cd5cde
 +fi
 diff --git a/tools/extract_sbe.sh b/tools/extract_sbe.sh
 new file mode 100755
-index 00000000..468273e8
+index 00000000..9c93170b
 --- /dev/null
 +++ b/tools/extract_sbe.sh
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
@@ -2250,6 +2250,7 @@ index 00000000..468273e8
 +  exit 1
 +fi
 +find . -name '*.orig' -size 0 -delete   # patch -b создаёт пустые .orig для новых файлов — не нужны
++ln -sf ../FORK_CHANGES.md .github/README.md   # README репозитория (в патч .github не входит)
 +echo "$NEW" > "$BASE_FILE"
 +
 +# 5. Настраиваем remote для будущих обновлений

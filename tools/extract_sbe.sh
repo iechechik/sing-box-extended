@@ -48,6 +48,7 @@ if ! patch -p1 -b -z .orig < "$PATCH_FILE"; then
   exit 1
 fi
 find . -name '*.orig' -size 0 -delete   # patch -b создаёт пустые .orig для новых файлов — не нужны
+ln -sf ../FORK_CHANGES.md .github/README.md   # README репозитория (в патч .github не входит)
 echo "$NEW" > "$BASE_FILE"
 
 # 5. Настраиваем remote для будущих обновлений
