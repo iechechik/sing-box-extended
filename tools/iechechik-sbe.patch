@@ -32,10 +32,10 @@ index bda283a8..de5c7424 100644
 +
 diff --git a/FORK_CHANGES.md b/FORK_CHANGES.md
 new file mode 100644
-index 00000000..b92354cd
+index 00000000..b1b94eb1
 --- /dev/null
 +++ b/FORK_CHANGES.md
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,91 @@
 +# Личный форк sing-box-extended
 +
 +Этот репозиторий является форком [shtorm-7/sing-box-extended](https://github.com/shtorm-7/sing-box-extended) и содержит локальные модификации для личного использования.
@@ -112,6 +112,12 @@ index 00000000..b92354cd
 +     | `PostStart`, `loopCheck` | `scheduledCheck` | замена вызова `CheckOutbounds` |
 +     | `DialContext`, `ListenPacket` | `noteDialSuccess`, `handleDialError` | точечные швы; тело апстрима живое |
 +   - обновление с апстримом — через `extract_sbe.sh`: после клона он сравнивает HEAD автора с `/opt/software/sbe-base.txt` и печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — что перенести в urltest_ext.go; если автор задел строки швов, `patch` упадёт с `.rej`. После успешного развёртывания `tools/publish_sbe.sh` делает merge-коммит (форк + автор), сам обновляет кумулятивный патч, ставит следующий тег `…-P<n>EXP` и пушит; `tools/docker_build_push.sh` собирает и пушит образ с этим тегом.
++11. **Тесты URLTest** (`protocol/group/urltest_ext_test.go`, `urltest_ext_probe_test.go`, `urltest_ext_helpers_test.go` — `//go:build with_urltest_ext`; `protocol/group/urltest_ext_stub_test.go` — `//go:build !with_urltest_ext`; `common/urltest/dialerror_unix_test.go` — `//go:build unix`):
++   - уровень 1 (без сети): гистерезис Select/tolerance, penalties (включая ограничение 65535 и неизвестный тег), выбор без истории (`exists=false`), Notice в performUpdateCheck (первый выбор без лога, обобщение TCP+UDP, смена только TCP, `alive N/M, dead: ...`), неизменность лидера при пустой истории, страйки noteDialFailure (порог 3 / окно 15 c / cooldown 30 c / сброс успехом), классификация ошибок дозвона (отмена вызывающего не считается; timeout/EOF/refused/reset считаются), handleDialError (dead-path → удаление истории + перепроверка `dial failure`; EHOSTUNREACH/refused → только страйк; nil-приёмник → false), IsPathDeadDialError (EHOSTDOWN/ENETDOWN/ENETUNREACH true; EHOSTUNREACH/refused/timeout/EOF/cancel/nil false);
++   - уровень 2 (стенд: httptest-сервер 204 + фейковый outbound, дозвон до сервера; управляемые задержка / первые N ошибок / блокировка до отмены ctx): запись замера в history сразу, retry только у outbound'ов с историей, перемер выброса (>2× прошлого) и холодного старта (`prev == nil`), force=true не удаляет историю упавшего vs force=false удаляет, свежесть `interval/2`, регрессии отмены запроса (`WithoutCancel`) и отмены `probeCtx` (проверка `probeCtx.Err()`), stale-fill (прошлый замер для не успевшего; упавший не маскируется), ожидание идущей проверки (`currentDelays`);
++   - не покрыто: вложенная urltest-группа (дедуп `b.checked`) — нужен стенд с OutboundManager;
++   - ради тестируемости (без изменения поведения): `urlTestRetryDelay` из `const` в `var`; поле `urlTestExt.probe` (по умолчанию `probeDeadCandidate`) — чтобы считать запуски одиночной пробы;
++   - запуск: `go test -race -count=1 ./protocol/group/ ./common/urltest/` (сборка без тега — тесты стаба и dialerror) и то же с `-tags with_gvisor,with_urltest_ext`; проверено, что тесты регрессий падают при возврате `ctx` вместо `context.WithoutCancel(ctx)` и при снятии проверки `probeCtx.Err()`.
 +
 +## Инструменты
 +
@@ -209,6 +215,74 @@ index 00000000..4570a3bb
 +	return errors.Is(err, syscall.EHOSTDOWN) ||
 +		errors.Is(err, syscall.ENETDOWN) ||
 +		errors.Is(err, syscall.ENETUNREACH)
++}
+diff --git a/common/urltest/dialerror_unix_test.go b/common/urltest/dialerror_unix_test.go
+new file mode 100644
+index 00000000..86b465d4
+--- /dev/null
++++ b/common/urltest/dialerror_unix_test.go
+@@ -0,0 +1,62 @@
++//go:build unix
++
++package urltest
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"syscall"
++	"testing"
++
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++type dialTimeoutError struct{}
++
++func (dialTimeoutError) Error() string   { return "i/o timeout" }
++func (dialTimeoutError) Timeout() bool   { return true }
++func (dialTimeoutError) Temporary() bool { return true }
++
++func opErr(errno syscall.Errno) error {
++	return &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: errno}}
++}
++
++func TestIsPathDeadDialErrorTrue(t *testing.T) {
++	for _, errno := range []syscall.Errno{syscall.EHOSTDOWN, syscall.ENETDOWN, syscall.ENETUNREACH} {
++		if !IsPathDeadDialError(errno) {
++			t.Fatalf("raw %v должен считаться dead-path", errno)
++		}
++		if !IsPathDeadDialError(opErr(errno)) {
++			t.Fatalf("%v в net.OpError/os.SyscallError должен считаться dead-path", errno)
++		}
++		if !IsPathDeadDialError(E.Cause(errno, "wrap")) {
++			t.Fatalf("%v в E.Cause должен считаться dead-path", errno)
++		}
++	}
++}
++
++func TestIsPathDeadDialErrorFalse(t *testing.T) {
++	cases := []struct {
++		name string
++		err  error
++	}{
++		{"nil", nil},
++		{"EHOSTUNREACH raw", syscall.EHOSTUNREACH},
++		{"EHOSTUNREACH wrapped", opErr(syscall.EHOSTUNREACH)},
++		{"ECONNREFUSED", opErr(syscall.ECONNREFUSED)},
++		{"ECONNRESET", opErr(syscall.ECONNRESET)},
++		{"timeout", &net.OpError{Op: "dial", Net: "tcp", Err: dialTimeoutError{}}},
++		{"EOF", io.EOF},
++		{"closed", os.ErrClosed},
++		{"canceled", context.Canceled},
++		{"plain", errors.New("boom")},
++	}
++	for _, c := range cases {
++		if IsPathDeadDialError(c.err) {
++			t.Fatalf("%s не должен считаться dead-path", c.name)
++		}
++	}
 +}
 diff --git a/experimental/clashapi/proxies.go b/experimental/clashapi/proxies.go
 index aff3a363..8b1c34c9 100644
@@ -450,10 +524,10 @@ index d79cf424..cd11c441 100644
  	var (
 diff --git a/protocol/group/urltest_ext.go b/protocol/group/urltest_ext.go
 new file mode 100644
-index 00000000..24503bb3
+index 00000000..6856cb5b
 --- /dev/null
 +++ b/protocol/group/urltest_ext.go
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,638 @@
 +//go:build with_urltest_ext
 +
 +package group
@@ -484,8 +558,10 @@ index 00000000..24503bb3
 +
 +var urltestExtOnce sync.Once
 +
++// urlTestRetryDelay — пауза перед повторной попыткой пробы; var, чтобы тесты могли её укоротить.
++var urlTestRetryDelay = 1500 * time.Millisecond
++
 +const (
-+	urlTestRetryDelay = 1500 * time.Millisecond
 +	// Разброс (jitter) момента запуска плановых проверок: разные группы не должны
 +	// идти залпом в одну и ту же секунду по тем же VPS.
 +	// Размер джиттера = 0.5 c на участника группы, но не больше 10 c.
@@ -510,6 +586,10 @@ index 00000000..24503bb3
 +
 +	dialAccess sync.Mutex
 +	dialFails  map[string]*urlTestDialFailure
++
++	// probe — одиночная проба после серии ошибок дозвона; по умолчанию x.probeDeadCandidate
++	// (поле — точка подмены для тестов, поведение не меняет).
++	probe func(outbound adapter.Outbound, historyTag string)
 +}
 +
 +type urlTestDialFailure struct {
@@ -534,11 +614,13 @@ index 00000000..24503bb3
 +			}
 +		}
 +	}
-+	return &urlTestExt{
++	x := &urlTestExt{
 +		g:         g,
 +		penalties: penalties,
 +		dialFails: make(map[string]*urlTestDialFailure),
 +	}
++	x.probe = x.probeDeadCandidate
++	return x
 +}
 +
 +func (g *URLTestGroup) scheduledCheck(closeChan <-chan struct{}) {
@@ -632,7 +714,7 @@ index 00000000..24503bb3
 +	state.lastProbe = now
 +	x.dialAccess.Unlock()
 +	x.g.logger.Debug("outbound ", tag, " dial failures (", dialErr, "), probing")
-+	go x.probeDeadCandidate(outbound, RealTag(outbound, network))
++	go x.probe(outbound, RealTag(outbound, network))
 +}
 +
 +// probeDeadCandidate — одиночная проба outbound'а после серии ошибок дозвона:
@@ -1084,6 +1166,219 @@ index 00000000..24503bb3
 +	}
 +	return delay
 +}
+diff --git a/protocol/group/urltest_ext_helpers_test.go b/protocol/group/urltest_ext_helpers_test.go
+new file mode 100644
+index 00000000..9a63e57c
+--- /dev/null
++++ b/protocol/group/urltest_ext_helpers_test.go
+@@ -0,0 +1,207 @@
++//go:build with_urltest_ext
++
++package group
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/urltest"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++// testLogger — минимальный логгер (log.Logger + log.ContextLogger), копит сообщения по уровням.
++type testLogger struct {
++	mu      sync.Mutex
++	notices []string
++	infos   []string
++	warns   []string
++	debugs  []string
++}
++
++func (l *testLogger) add(dst *[]string, args ...any) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	*dst = append(*dst, fmt.Sprint(args...))
++}
++
++func (l *testLogger) Trace(args ...any)  {}
++func (l *testLogger) Debug(args ...any)  { l.add(&l.debugs, args...) }
++func (l *testLogger) Info(args ...any)   { l.add(&l.infos, args...) }
++func (l *testLogger) Notice(args ...any) { l.add(&l.notices, args...) }
++func (l *testLogger) Warn(args ...any)   { l.add(&l.warns, args...) }
++func (l *testLogger) Error(args ...any)  {}
++func (l *testLogger) Fatal(args ...any)  { panic(fmt.Sprint(args...)) }
++func (l *testLogger) Panic(args ...any)  { panic(fmt.Sprint(args...)) }
++
++func (l *testLogger) TraceContext(ctx context.Context, args ...any)  {}
++func (l *testLogger) DebugContext(ctx context.Context, args ...any)  {}
++func (l *testLogger) InfoContext(ctx context.Context, args ...any)   {}
++func (l *testLogger) NoticeContext(ctx context.Context, args ...any) {}
++func (l *testLogger) WarnContext(ctx context.Context, args ...any)   {}
++func (l *testLogger) ErrorContext(ctx context.Context, args ...any)  {}
++func (l *testLogger) FatalContext(ctx context.Context, args ...any)  { panic(fmt.Sprint(args...)) }
++func (l *testLogger) PanicContext(ctx context.Context, args ...any)  { panic(fmt.Sprint(args...)) }
++
++func (l *testLogger) Notices() []string {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return append([]string(nil), l.notices...)
++}
++
++func (l *testLogger) ResetNotices() {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.notices = nil
++}
++
++var (
++	_ log.Logger        = (*testLogger)(nil)
++	_ log.ContextLogger = (*testLogger)(nil)
++)
++
++// testServer — локальный HTTP-сервер для проб: отвечает 204, может спать delay мс.
++type testServer struct {
++	*httptest.Server
++	delay    atomic.Int64
++	requests atomic.Int32
++}
++
++func newTestServer(t *testing.T) *testServer {
++	t.Helper()
++	s := &testServer{}
++	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		s.requests.Add(1)
++		if d := s.delay.Load(); d > 0 {
++			time.Sleep(time.Duration(d) * time.Millisecond)
++		}
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	t.Cleanup(s.Server.Close)
++	return s
++}
++
++// addr — host:port сервера (куда дозвоняется фейковый outbound).
++func (s *testServer) addr() string {
++	return strings.TrimPrefix(s.Server.URL, "http://")
++}
++
++// link — URL для проб.
++func (s *testServer) link() string {
++	return s.Server.URL + "/"
++}
++
++// fakeOutbound — фейковый outbound: дозвоняется до testServer, задержку/ошибки можно задавать.
++type fakeOutbound struct {
++	outbound.Adapter
++	serverAddr string
++	dialDelay  time.Duration // задержка перед возвратом соединения (управляемая латентность)
++	failFirst  int32         // первые N попыток завершаются ошибкой
++	alwaysFail bool
++	err        error
++	block      chan struct{} // если не nil — дозвон ждёт закрытия канала или отмены ctx
++	attempts   atomic.Int32
++}
++
++func newFakeOutbound(tag string, srv *testServer) *fakeOutbound {
++	return newFakeOutboundNet(tag, srv, []string{N.NetworkTCP, N.NetworkUDP})
++}
++
++func newFakeOutboundNet(tag string, srv *testServer, networks []string) *fakeOutbound {
++	return &fakeOutbound{
++		Adapter:    outbound.NewAdapter("fake", tag, networks, nil),
++		serverAddr: srv.addr(),
++	}
++}
++
++func (f *fakeOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	n := f.attempts.Add(1)
++	if f.block != nil {
++		select {
++		case <-f.block:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	if f.dialDelay > 0 {
++		timer := time.NewTimer(f.dialDelay)
++		select {
++		case <-timer.C:
++		case <-ctx.Done():
++			timer.Stop()
++			return nil, ctx.Err()
++		}
++	}
++	if f.alwaysFail || n <= f.failFirst {
++		if f.err != nil {
++			return nil, f.err
++		}
++		return nil, errors.New("fake dial failure")
++	}
++	var d net.Dialer
++	return d.DialContext(ctx, "tcp", f.serverAddr)
++}
++
++func (f *fakeOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("fake listen packet failure")
++}
++
++// newTestGroup — группа с ext, без pause/PostStart (их нет в тестах).
++func newTestGroup(t *testing.T, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, penalties map[string]uint16) *URLTestGroup {
++	t.Helper()
++	if interval == 0 {
++		interval = 5 * time.Minute
++	}
++	history := urltest.NewHistoryStorage()
++	ctx := service.ContextWithPtr(context.Background(), history)
++	if tolerance == 0 {
++		tolerance = 50
++	}
++	g, err := NewURLTestGroup(ctx, nil, logger, outbounds, link, interval, tolerance, 24*time.Hour, false)
++	if err != nil {
++		t.Fatalf("NewURLTestGroup: %v", err)
++	}
++	g.ext = newURLTestExt(g, penalties)
++	return g
++}
++
++func storeHistory(g *URLTestGroup, tag string, delay uint16, when time.Time) {
++	g.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: when, Delay: delay})
++}
++
++func waitFor(t *testing.T, what string, cond func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		if cond() {
++			return
++		}
++		time.Sleep(2 * time.Millisecond)
++	}
++	t.Fatalf("timeout waiting for %s", what)
++}
++
++// shortenRetry укорачивает паузу перед retry пробы на время теста.
++func shortenRetry(t *testing.T) {
++	t.Helper()
++	old := urlTestRetryDelay
++	urlTestRetryDelay = 5 * time.Millisecond
++	t.Cleanup(func() { urlTestRetryDelay = old })
++}
++
++var _ = C.TCPTimeout
 diff --git a/protocol/group/urltest_ext_platform_other.go b/protocol/group/urltest_ext_platform_other.go
 new file mode 100644
 index 00000000..5f3bba77
@@ -1112,6 +1407,270 @@ index 00000000..b945e94d
 +import "github.com/sagernet/sing-box/log"
 +
 +func warnDialStrikesPlatform(log.Logger) {}
+diff --git a/protocol/group/urltest_ext_probe_test.go b/protocol/group/urltest_ext_probe_test.go
+new file mode 100644
+index 00000000..fe4863ac
+--- /dev/null
++++ b/protocol/group/urltest_ext_probe_test.go
+@@ -0,0 +1,258 @@
++//go:build with_urltest_ext
++
++package group
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++// 9. Успешная проба пишется в result и в history сразу, не дожидаясь медленных.
++func TestProbeSuccessResultAndHistory(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	fast := newFakeOutbound("fast", srv)
++	slow := newFakeOutbound("slow", srv)
++	block := make(chan struct{})
++	slow.block = block
++	release := sync.OnceFunc(func() { close(block) })
++	t.Cleanup(release)
++	g := newTestGroup(t, logger, []adapter.Outbound{fast, slow}, srv.link(), 5*time.Minute, 50, nil)
++	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++	defer cancel()
++	result := urlTestOutboundsWithProbe(ctx, context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, true)
++	if _, ok := result["fast"]; !ok {
++		t.Fatalf("fast должен быть в result: %v", result)
++	}
++	if g.history.LoadURLTestHistory("fast") == nil {
++		t.Fatal("fast должен быть записан в history сразу, до конца батча")
++	}
++	if _, ok := result["slow"]; ok {
++		t.Fatalf("slow не должен успеть к снимку: %v", result)
++	}
++	release()
++	waitFor(t, "slow дописывает замер в history после завершения", func() bool {
++		return g.history.LoadURLTestHistory("slow") != nil
++	})
++}
++
++// 10. Retry только для outbound'ов с историей.
++func TestRetryOnlyWithHistory(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++
++	withHist := newFakeOutbound("with", srv)
++	withHist.failFirst = 1
++	g := newTestGroup(t, logger, []adapter.Outbound{withHist}, srv.link(), 5*time.Minute, 50, nil)
++	storeHistory(g, "with", 50, time.Now())
++	result := urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, true)
++	if n := withHist.attempts.Load(); n != 2 {
++		t.Fatalf("с историей: ожидалось 2 попытки (retry), получено %d", n)
++	}
++	if _, ok := result["with"]; !ok {
++		t.Fatalf("после успешного retry outbound должен быть жив: %v", result)
++	}
++
++	noHist := newFakeOutbound("nohist", srv)
++	noHist.failFirst = 1
++	g2 := newTestGroup(t, logger, []adapter.Outbound{noHist}, srv.link(), 5*time.Minute, 50, nil)
++	result2 := urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g2.history, logger, g2.outbounds, g2.link, g2.interval, true)
++	if n := noHist.attempts.Load(); n != 1 {
++		t.Fatalf("без истории: retry не делается, ожидалась 1 попытка, получено %d", n)
++	}
++	if _, ok := result2["nohist"]; ok {
++		t.Fatalf("упавший outbound не должен попасть в результат: %v", result2)
++	}
++}
++
++// 11. Перемер выбросов: prev=20ms, замер ~80ms (>2x) -> второй замер; холодный старт тоже перемеряется.
++func TestSpikeRemeasure(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++
++	o := newFakeOutbound("o", srv)
++	o.dialDelay = 80 * time.Millisecond
++	g := newTestGroup(t, logger, []adapter.Outbound{o}, srv.link(), 5*time.Minute, 50, nil)
++	storeHistory(g, "o", 20, time.Now().Add(-time.Hour))
++	urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, true)
++	if n := o.attempts.Load(); n != 2 {
++		t.Fatalf("spike-перемер: ожидалось 2 попытки, получено %d", n)
++	}
++	if h := g.history.LoadURLTestHistory("o"); h == nil || h.Delay < 80 {
++		t.Fatalf("в историю должен записаться минимум двух замеров (>=80ms), получено %+v", h)
++	}
++
++	cold := newFakeOutbound("cold", srv)
++	cold.dialDelay = 5 * time.Millisecond
++	g2 := newTestGroup(t, logger, []adapter.Outbound{cold}, srv.link(), 5*time.Minute, 50, nil)
++	urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g2.history, logger, g2.outbounds, g2.link, g2.interval, true)
++	if n := cold.attempts.Load(); n != 2 {
++		t.Fatalf("холодный старт (prev=nil): ожидалось 2 попытки, получено %d", n)
++	}
++}
++
++// 12. force=true — история упавшего не удаляется; force=false — удаляется в конце батча.
++func TestForceKeepsHistoryOfFailedOutbound(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	bad := newFakeOutbound("bad", srv)
++	bad.alwaysFail = true
++	g := newTestGroup(t, logger, []adapter.Outbound{bad}, srv.link(), 5*time.Minute, 50, nil)
++
++	storeHistory(g, "bad", 50, time.Now().Add(-time.Hour))
++	urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, true)
++	if g.history.LoadURLTestHistory("bad") == nil {
++		t.Fatal("force=true: история упавшего outbound'а не должна удаляться")
++	}
++
++	storeHistory(g, "bad", 50, time.Now().Add(-time.Hour))
++	urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, false)
++	if g.history.LoadURLTestHistory("bad") != nil {
++		t.Fatal("force=false: история упавшего outbound'а должна быть удалена")
++	}
++}
++
++// 13. Свежесть: плановая проверка пропускает замер младше interval/2 и пробует старше.
++func TestScheduledFreshness(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	o := newFakeOutbound("o", srv)
++	g := newTestGroup(t, logger, []adapter.Outbound{o}, srv.link(), 10*time.Second, 50, nil)
++
++	storeHistory(g, "o", 42, time.Now()) // свежий (< 5s)
++	result := urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, false)
++	if n := o.attempts.Load(); n != 0 {
++		t.Fatalf("свежий замер (< interval/2) должен пропускаться: попыток %d", n)
++	}
++	if d, ok := result["o"]; !ok || d != 42 {
++		t.Fatalf("пропущенный свежий outbound должен получить значение из истории: %v", result)
++	}
++
++	storeHistory(g, "o", 42, time.Now().Add(-6*time.Second)) // старше interval/2
++	o.attempts.Store(0)
++	urlTestOutboundsWithProbe(context.Background(), context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, false)
++	if n := o.attempts.Load(); n != 1 {
++		t.Fatalf("замер старше interval/2 должен перепроверяться: попыток %d", n)
++	}
++}
++
++// 14. Регрессия: дедлайн запроса не отменяет пробы (WithoutCancel); медленный outbound дописывает замер.
++func TestURLTestOutboundsDeadlineDoesNotCancelProbes(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	fast := newFakeOutbound("fast", srv)
++	slow := newFakeOutbound("slow", srv)
++	slow.dialDelay = 150 * time.Millisecond
++	g := newTestGroup(t, logger, []adapter.Outbound{fast, slow}, srv.link(), 5*time.Minute, 50, nil)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++	result := URLTestOutbounds(ctx, nil, g.history, logger, g.outbounds, g.link, g.interval, true)
++	if _, ok := result["fast"]; !ok {
++		t.Fatalf("fast должен быть в снимке ответа: %v", result)
++	}
++	waitFor(t, "медленный outbound дописывает замер в history после дедлайна", func() bool {
++		return g.history.LoadURLTestHistory("slow") != nil
++	})
++}
++
++// 15. Регрессия: отмена probeCtx — не отказ outbound'а (failed/история не трогаются).
++func TestProbeCtxCancelIsNotFailure(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	blocked := newFakeOutbound("blocked", srv)
++	block := make(chan struct{})
++	blocked.block = block
++	release := sync.OnceFunc(func() { close(block) })
++	t.Cleanup(release)
++	g := newTestGroup(t, logger, []adapter.Outbound{blocked}, srv.link(), 10*time.Second, 50, nil)
++	storeHistory(g, "blocked", 77, time.Now().Add(-time.Hour))
++
++	probeCtx, cancelProbe := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		urlTestOutboundsWithProbe(context.Background(), probeCtx, nil, g.history, logger, g.outbounds, g.link, g.interval, false)
++	}()
++	time.Sleep(30 * time.Millisecond)
++	cancelProbe()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("проверка не завершилась после отмены probeCtx")
++	}
++	if g.history.LoadURLTestHistory("blocked") == nil {
++		t.Fatal("отмена probeCtx не должна удалять историю outbound'а")
++	}
++}
++
++// 16. Stale-fill: не успевший к дедлайну получает прошлый замер; упавший — не маскируется.
++func TestStaleFillOnDeadline(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	fast := newFakeOutbound("fast", srv)
++	slow := newFakeOutbound("slow", srv)
++	block := make(chan struct{})
++	slow.block = block
++	release := sync.OnceFunc(func() { close(block) })
++	t.Cleanup(release)
++	bad := newFakeOutbound("bad", srv)
++	bad.alwaysFail = true
++	g := newTestGroup(t, logger, []adapter.Outbound{fast, slow, bad}, srv.link(), 10*time.Second, 50, nil)
++	storeHistory(g, "slow", 123, time.Now().Add(-time.Hour))
++	storeHistory(g, "bad", 77, time.Now().Add(-time.Hour))
++
++	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
++	defer cancel()
++	result := URLTestOutbounds(ctx, nil, g.history, logger, g.outbounds, g.link, g.interval, true)
++	if _, ok := result["fast"]; !ok {
++		t.Fatalf("fast должен быть в снимке: %v", result)
++	}
++	if d, ok := result["slow"]; !ok || d != 123 {
++		t.Fatalf("stale-fill: slow должен получить прошлый замер 123: %v", result)
++	}
++	if _, ok := result["bad"]; ok {
++		t.Fatalf("упавший outbound не должен маскироваться прошлым замером: %v", result)
++	}
++	release()
++	waitFor(t, "медленный outbound дописывает новый замер", func() bool {
++		h := g.history.LoadURLTestHistory("slow")
++		return h != nil && h.Delay != 123
++	})
++}
++
++// 17. Второй вызов urlTest во время идущей проверки ждёт и отдаёт currentDelays.
++func TestURLTestWaitsOngoingCheck(t *testing.T) {
++	shortenRetry(t)
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	slow := newFakeOutbound("slow", srv)
++	slow.dialDelay = 120 * time.Millisecond
++	g := newTestGroup(t, logger, []adapter.Outbound{slow}, srv.link(), 5*time.Minute, 50, nil)
++
++	firstDone := make(chan struct{})
++	go func() {
++		defer close(firstDone)
++		_, _ = g.urlTest(context.Background(), true)
++	}()
++	waitFor(t, "первая проверка началась", func() bool { return g.checking.Load() })
++
++	second, err := g.urlTest(context.Background(), false)
++	if err != nil {
++		t.Fatalf("второй urlTest: %v", err)
++	}
++	if len(second) == 0 || second["slow"] == 0 {
++		t.Fatalf("второй вызов должен вернуть замеры идущей проверки (currentDelays), получено %v", second)
++	}
++	<-firstDone
++}
 diff --git a/protocol/group/urltest_ext_stub.go b/protocol/group/urltest_ext_stub.go
 new file mode 100644
 index 00000000..3831e9d3
@@ -1178,6 +1737,456 @@ index 00000000..3831e9d3
 +
 +func (x *urlTestExt) handleDialError(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) bool {
 +	return false
++}
+diff --git a/protocol/group/urltest_ext_stub_test.go b/protocol/group/urltest_ext_stub_test.go
+new file mode 100644
+index 00000000..f523cfda
+--- /dev/null
++++ b/protocol/group/urltest_ext_stub_test.go
+@@ -0,0 +1,69 @@
++//go:build !with_urltest_ext
++
++package group
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/urltest"
++	"github.com/sagernet/sing-box/log"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++type stubOutbound struct {
++	outbound.Adapter
++}
++
++func (s *stubOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return nil, errors.New("not used")
++}
++
++func (s *stubOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("not used")
++}
++
++// Сборка без with_urltest_ext: ext == nil, работает upstream-алгоритм, швы не паникуют.
++func TestStubGroupUpstreamSelect(t *testing.T) {
++	history := urltest.NewHistoryStorage()
++	ctx := service.ContextWithPtr(context.Background(), history)
++	a := &stubOutbound{Adapter: outbound.NewAdapter("fake", "a", []string{N.NetworkTCP, N.NetworkUDP}, nil)}
++	b := &stubOutbound{Adapter: outbound.NewAdapter("fake", "b", []string{N.NetworkTCP, N.NetworkUDP}, nil)}
++	g, err := NewURLTestGroup(ctx, nil, log.NewNOPFactory().Logger(), []adapter.Outbound{a, b}, "http://127.0.0.1:1/", 5*time.Minute, 50, time.Hour, false)
++	if err != nil {
++		t.Fatalf("NewURLTestGroup: %v", err)
++	}
++	if newURLTestExt(g, map[string]uint16{"ghost": 1}) != nil {
++		t.Fatal("без with_urltest_ext newURLTestExt должен возвращать nil")
++	}
++	if g.ext != nil {
++		t.Fatal("без with_urltest_ext g.ext должен быть nil")
++	}
++	now := time.Now()
++	history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: now, Delay: 100})
++	history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: now, Delay: 60})
++	g.selectedOutboundTCP.Store(a)
++	// tolerance 50: 100 <= 60+50 -> остаётся a.
++	got, exists := g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(a) || !exists {
++		t.Fatalf("upstream Select: ожидался a(true), получено %v(%v)", got, exists)
++	}
++	// b заметно быстрее -> b.
++	history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: now, Delay: 40})
++	got, _ = g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(b) {
++		t.Fatalf("upstream Select: ожидался b, получено %v", got)
++	}
++	// Швы на nil-ext не паникуют.
++	g.ext.noteDialSuccess("a")
++	if g.ext.handleDialError(ctx, a, N.NetworkTCP, errors.New("x")) {
++		t.Fatal("nil-ext: handleDialError должен вернуть false")
++	}
++}
+diff --git a/protocol/group/urltest_ext_test.go b/protocol/group/urltest_ext_test.go
+new file mode 100644
+index 00000000..41c1458a
+--- /dev/null
++++ b/protocol/group/urltest_ext_test.go
+@@ -0,0 +1,369 @@
++//go:build with_urltest_ext
++
++package group
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// 1. Select: гистерезис (tolerance).
++func TestSelectHysteresis(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	b := newFakeOutbound("b", srv)
++	g := newTestGroup(t, logger, []adapter.Outbound{a, b}, srv.link(), 0, 50, nil)
++	now := time.Now()
++	storeHistory(g, "a", 100, now)
++	storeHistory(g, "b", 60, now)
++	g.selectedOutboundTCP.Store(a)
++
++	got, exists := g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(a) || !exists {
++		t.Fatalf("лидер A=100, B=60, tolerance 50: ожидался A(true), получено %v(%v)", got, exists)
++	}
++	// Равенство на границе A == best+tolerance -> остаётся A.
++	storeHistory(g, "b", 50, now)
++	got, _ = g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(a) {
++		t.Fatalf("A=100, B=50, tolerance 50: ожидался A, получено %v", got)
++	}
++	// Заметно быстрее -> переключение на B.
++	storeHistory(g, "b", 40, now)
++	got, _ = g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(b) {
++		t.Fatalf("A=100, B=40, tolerance 50: ожидался B, получено %v", got)
++	}
++}
++
++// 2. Select: penalties.
++func TestSelectPenalties(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	b := newFakeOutbound("b", srv)
++	g := newTestGroup(t, logger, []adapter.Outbound{a, b}, srv.link(), 0, 10, map[string]uint16{"b": 100})
++	now := time.Now()
++	storeHistory(g, "a", 50, now)
++	storeHistory(g, "b", 30, now)
++
++	got, _ := g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(a) {
++		t.Fatalf("A=50, B=30+penalty100: ожидался A, получено %v", got)
++	}
++	if d := g.ext.effectiveDelay(a, 50); d != 50 {
++		t.Fatalf("effectiveDelay(A)=%d, ожидалось 50", d)
++	}
++	if d := g.ext.effectiveDelay(b, 30); d != 130 {
++		t.Fatalf("effectiveDelay(B,30)=%d, ожидалось 130", d)
++	}
++	// penalty на неизвестный тег не влияет: effectiveDelay других outbound'ов = delay.
++	if d := g.ext.effectiveDelay(a, 10); d != 10 {
++		t.Fatalf("penalty на посторонний тег повлиял: %d", d)
++	}
++	// delay+penalty ограничено 65535.
++	if d := g.ext.effectiveDelay(b, 65530); d != 65535 {
++		t.Fatalf("effectiveDelay(B,65530)=%d, ожидалось 65535", d)
++	}
++}
++
++// 3. Select без истории: первый подходящий член с exists=false; нет подходящих -> nil,false.
++func TestSelectNoHistory(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	tcpOnly := newFakeOutboundNet("tcp-only", srv, []string{N.NetworkTCP})
++	g := newTestGroup(t, logger, []adapter.Outbound{tcpOnly, a}, srv.link(), 0, 50, nil)
++
++	got, exists := g.Select(N.NetworkTCP)
++	if got != adapter.Outbound(tcpOnly) || exists {
++		t.Fatalf("без истории: ожидался первый член (tcp-only, false), получено %v(%v)", got, exists)
++	}
++	got, exists = g.Select(N.NetworkUDP)
++	if got != adapter.Outbound(a) || exists {
++		t.Fatalf("UDP: ожидался первый udp-член (a, false), получено %v(%v)", got, exists)
++	}
++	// Нет подходящих членов -> nil,false.
++	g2 := newTestGroup(t, logger, []adapter.Outbound{tcpOnly}, srv.link(), 0, 50, nil)
++	got, exists = g2.Select(N.NetworkUDP)
++	if got != nil || exists {
++		t.Fatalf("UDP при только TCP-членах: ожидалось nil,false, получено %v(%v)", got, exists)
++	}
++}
++
++// 4. performUpdateCheck: первый выбор без Notice; смена -> один Notice; обобщение TCP+UDP.
++func TestPerformUpdateCheckNotice(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	b := newFakeOutbound("b", srv)
++	c := newFakeOutbound("c", srv)
++	d := newFakeOutboundNet("d", srv, []string{N.NetworkTCP}) // только TCP
++	g := newTestGroup(t, logger, []adapter.Outbound{a, b, c, d}, srv.link(), 0, 10, nil)
++	now := time.Now()
++	storeHistory(g, "a", 100, now)
++
++	logger.ResetNotices()
++	if !g.ext.performUpdateCheckWithReason("scheduled check") {
++		t.Fatal("первый выбор лидера: ожидался true")
++	}
++	if n := logger.Notices(); len(n) != 0 {
++		t.Fatalf("первый выбор лидера не должен логироваться: %v", n)
++	}
++	// B чуть быстрее, но в пределах tolerance (100 <= 95+10) -> смены нет, Notice нет
++	storeHistory(g, "b", 95, now)
++	g.ext.performUpdateCheckWithReason("scheduled check")
++	if n := logger.Notices(); len(n) != 0 {
++		t.Fatalf("в пределах tolerance смены быть не должно: %v", n)
++	}
++	// Смена TCP и UDP одним обобщённым сообщением.
++	storeHistory(g, "b", 40, now)
++	g.ext.performUpdateCheckWithReason("scheduled check")
++	notices := logger.Notices()
++	if len(notices) != 1 {
++		t.Fatalf("ожидался ровно один Notice, получено %d: %v", len(notices), notices)
++	}
++	for _, want := range []string{"a (100ms) -> b (40ms)", "(scheduled check)", "alive 2/4", "dead: c, d"} {
++		if !strings.Contains(notices[0], want) {
++			t.Fatalf("Notice %q не содержит %q", notices[0], want)
++		}
++	}
++	// Смена только TCP: d — tcp-only и быстрее лидера; UDP остаётся на B.
++	logger.Notices()
++	logger.ResetNotices()
++	storeHistory(g, "d", 20, now)
++	g.ext.performUpdateCheckWithReason("scheduled check")
++	notices = logger.Notices()
++	if len(notices) != 1 || !strings.Contains(notices[0], "tcp:b (40ms) -> d (20ms)") {
++		t.Fatalf("ожидалась смена только TCP: %v", notices)
++	}
++}
++
++// 5. Условие exists: если история стёрта у всех, лидер не меняется на «первого члена».
++func TestSelectExistsKeepsLeader(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	b := newFakeOutbound("b", srv)
++	g := newTestGroup(t, logger, []adapter.Outbound{a, b}, srv.link(), 0, 50, nil)
++	g.selectedOutboundTCP.Store(a)
++	g.selectedOutboundUDP.Store(a)
++	g.history.DeleteURLTestHistory("a")
++	g.history.DeleteURLTestHistory("b")
++
++	if changed := g.ext.performUpdateCheckWithReason("scheduled check"); changed {
++		t.Fatal("лидер не должен меняться, когда истории нет ни у кого")
++	}
++	if g.selectedOutboundTCP.Load() != adapter.Outbound(a) {
++		t.Fatal("лидер сменился на первого члена без истории")
++	}
++}
++
++// 6. Страйки noteDialFailure: порог 3 за 15 c, окно, cooldown 30 c, сброс успехом.
++func TestNoteDialFailureStrikes(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	g := newTestGroup(t, logger, []adapter.Outbound{a}, srv.link(), 0, 50, nil)
++	x := g.ext
++	var probes atomic.Int32
++	x.probe = func(adapter.Outbound, string) { probes.Add(1) }
++	ctx := context.Background()
++	dialErr := errors.New("dial failed")
++
++	x.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	time.Sleep(20 * time.Millisecond)
++	if probes.Load() != 0 {
++		t.Fatalf("после 2 ошибок проба не должна запускаться: %d", probes.Load())
++	}
++	x.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	waitFor(t, "одиночная проба после 3 ошибок", func() bool { return probes.Load() == 1 })
++	time.Sleep(20 * time.Millisecond)
++	if probes.Load() != 1 {
++		t.Fatalf("ожидалась ровно одна проба, получено %d", probes.Load())
++	}
++
++	// cooldown 30 c блокирует вторую пробу.
++	for i := 0; i < 4; i++ {
++		x.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	}
++	time.Sleep(20 * time.Millisecond)
++	if probes.Load() != 1 {
++		t.Fatalf("cooldown не удержал пробу: %d", probes.Load())
++	}
++	// Снимаем cooldown (время двигаем в state, не sleep) -> следующая серия даёт пробу.
++	x.dialAccess.Lock()
++	st := x.dialFails["a"]
++	st.lastProbe = time.Now().Add(-urlTestDialFailCooldown - time.Second)
++	st.since = time.Now()
++	st.count = 0
++	x.dialAccess.Unlock()
++	for i := 0; i < 3; i++ {
++		x.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	}
++	waitFor(t, "вторая проба после cooldown", func() bool { return probes.Load() == 2 })
++
++	// Окно 15 c: после истечения окна счётчик с нуля.
++	g2 := newTestGroup(t, logger, []adapter.Outbound{a}, srv.link(), 0, 50, nil)
++	x2 := g2.ext
++	var probes2 atomic.Int32
++	x2.probe = func(adapter.Outbound, string) { probes2.Add(1) }
++	x2.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x2.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x2.dialAccess.Lock()
++	x2.dialFails["a"].since = time.Now().Add(-urlTestDialFailWindow - time.Second)
++	x2.dialAccess.Unlock()
++	x2.noteDialFailure(ctx, a, N.NetworkTCP, dialErr) // окно истекло -> count с нуля (1)
++	time.Sleep(20 * time.Millisecond)
++	if probes2.Load() != 0 {
++		t.Fatalf("после истёкшего окна проба не должна запускаться: %d", probes2.Load())
++	}
++	x2.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x2.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	waitFor(t, "проба после 3 ошибок в новом окне", func() bool { return probes2.Load() == 1 })
++
++	// Успех сбрасывает счётчик.
++	g3 := newTestGroup(t, logger, []adapter.Outbound{a}, srv.link(), 0, 50, nil)
++	x3 := g3.ext
++	var probes3 atomic.Int32
++	x3.probe = func(adapter.Outbound, string) { probes3.Add(1) }
++	x3.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x3.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x3.noteDialSuccess("a")
++	x3.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	x3.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	time.Sleep(20 * time.Millisecond)
++	if probes3.Load() != 0 {
++		t.Fatalf("после success счётчик должен был сброситься: %d", probes3.Load())
++	}
++	x3.noteDialFailure(ctx, a, N.NetworkTCP, dialErr)
++	waitFor(t, "проба после сброса+3 ошибок", func() bool { return probes3.Load() == 1 })
++}
++
++type fakeTimeoutError struct{}
++
++func (fakeTimeoutError) Error() string   { return "i/o timeout" }
++func (fakeTimeoutError) Timeout() bool   { return true }
++func (fakeTimeoutError) Temporary() bool { return true }
++
++// 7. Классификация ошибок дозвона: отмена вызывающего не считается; таймаут/EOF/refused/reset — считаются.
++func TestNoteDialFailureClassification(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	outs := []*fakeOutbound{newFakeOutbound("t1", srv), newFakeOutbound("t2", srv), newFakeOutbound("t3", srv), newFakeOutbound("t4", srv)}
++	list := make([]adapter.Outbound, 0, len(outs))
++	for _, o := range outs {
++		list = append(list, o)
++	}
++	g := newTestGroup(t, logger, list, srv.link(), 0, 50, nil)
++	x := g.ext
++	x.probe = func(adapter.Outbound, string) {}
++	dialErr := errors.New("dial failed")
++
++	// Отмена вызывающего: ctx уже отменён -> не считается.
++	canceledCtx, cancel := context.WithCancel(context.Background())
++	cancel()
++	x.noteDialFailure(canceledCtx, outs[0], N.NetworkTCP, dialErr)
++	if st := x.dialFails["t1"]; st != nil {
++		t.Fatalf("отмена вызывающего (ctx.Err()!=nil) не должна считаться: %+v", st)
++	}
++	// dialErr == context.Canceled -> не считается.
++	x.noteDialFailure(context.Background(), outs[0], N.NetworkTCP, context.Canceled)
++	if st := x.dialFails["t1"]; st != nil {
++		t.Fatalf("context.Canceled не должна считаться: %+v", st)
++	}
++	// Таймаут самого дозвона при живом ctx -> считается.
++	timeoutErr := &net.OpError{Op: "dial", Net: "tcp", Err: fakeTimeoutError{}}
++	x.noteDialFailure(context.Background(), outs[0], N.NetworkTCP, timeoutErr)
++	if st := x.dialFails["t1"]; st == nil || st.count != 1 {
++		t.Fatalf("таймаут дозвона при живом ctx должен считаться: %+v", st)
++	}
++	// EOF -> считается.
++	x.noteDialFailure(context.Background(), outs[1], N.NetworkTCP, os.ErrClosed)
++	if st := x.dialFails["t2"]; st == nil || st.count != 1 {
++		t.Fatalf("EOF/closed должен считаться: %+v", st)
++	}
++	// refused -> считается.
++	x.noteDialFailure(context.Background(), outs[2], N.NetworkTCP, &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}})
++	if st := x.dialFails["t3"]; st == nil || st.count != 1 {
++		t.Fatalf("ECONNREFUSED должен считаться: %+v", st)
++	}
++	// reset -> считается.
++	x.noteDialFailure(context.Background(), outs[3], N.NetworkTCP, &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}})
++	if st := x.dialFails["t4"]; st == nil || st.count != 1 {
++		t.Fatalf("ECONNRESET должен считаться: %+v", st)
++	}
++}
++
++// 8. handleDialError: dead-path -> удаление истории + перепроверка (dial failure); иначе — страйк.
++func TestHandleDialError(t *testing.T) {
++	logger := &testLogger{}
++	srv := newTestServer(t)
++	a := newFakeOutbound("a", srv)
++	b := newFakeOutbound("b", srv)
++	g := newTestGroup(t, logger, []adapter.Outbound{a, b}, srv.link(), 0, 10, nil)
++	x := g.ext
++	x.probe = func(adapter.Outbound, string) {}
++	now := time.Now()
++	storeHistory(g, "a", 100, now)
++	storeHistory(g, "a", 100, now)
++	storeHistory(g, "b", 50, now)
++	g.selectedOutboundTCP.Store(a)
++	logger.ResetNotices()
++
++	deadErr := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EHOSTDOWN}}
++	if !x.handleDialError(context.Background(), a, N.NetworkTCP, deadErr) {
++		t.Fatal("dead-path: handleDialError должен вернуть true")
++	}
++	if g.history.LoadURLTestHistory("a") != nil {
++		t.Fatal("dead-path: история outbound'а должна быть удалена")
++	}
++	notices := logger.Notices()
++	if len(notices) != 1 || !strings.Contains(notices[0], "(dial failure)") {
++		t.Fatalf("ожидался Notice с причиной dial failure: %v", notices)
++	}
++	// EHOSTUNREACH — ошибка назначения, не dead-path: только страйк, история остаётся.
++	storeHistory(g, "a", 100, time.Now())
++	unreach := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EHOSTUNREACH}}
++	if !x.handleDialError(context.Background(), a, N.NetworkTCP, unreach) {
++		t.Fatal("EHOSTUNREACH: handleDialError должен вернуть true (обработано)")
++	}
++	if g.history.LoadURLTestHistory("a") == nil {
++		t.Fatal("EHOSTUNREACH не должен удалять историю")
++	}
++	x.dialAccess.Lock()
++	st := x.dialFails["a"]
++	x.dialAccess.Unlock()
++	if st == nil || st.count != 1 {
++		t.Fatalf("EHOSTUNREACH должен дать страйк: %+v", st)
++	}
++	// ECONNREFUSED — тоже только страйк.
++	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
++	if !x.handleDialError(context.Background(), a, N.NetworkTCP, refused) {
++		t.Fatal("ECONNREFUSED: handleDialError должен вернуть true")
++	}
++	x.dialAccess.Lock()
++	st = x.dialFails["a"]
++	x.dialAccess.Unlock()
++	if st == nil || st.count != 2 {
++		t.Fatalf("ECONNREFUSED должен добавить страйк: %+v", st)
++	}
++	// nil-приёмник.
++	var nilExt *urlTestExt
++	nilExt.noteDialSuccess("a")
++	if nilExt.handleDialError(context.Background(), a, N.NetworkTCP, deadErr) {
++		t.Fatal("nil-приёмник: handleDialError должен вернуть false")
++	}
 +}
 diff --git a/release/DEFAULT_BUILD_TAGS_DOCKER b/release/DEFAULT_BUILD_TAGS_DOCKER
 index c08c2388..3cba21b1 100644
