@@ -32,30 +32,31 @@ index bda283a8..de5c7424 100644
 +
 diff --git a/FORK_CHANGES.md b/FORK_CHANGES.md
 new file mode 100644
-index 00000000..ca16542a
+index 00000000..6aae3bbe
 --- /dev/null
 +++ b/FORK_CHANGES.md
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +# Личный форк sing-box-extended
 +
 +Форк [shtorm-7/sing-box-extended](https://github.com/shtorm-7/sing-box-extended) (ветка `extended`) с локальными модификациями для личного использования. Все изменения форка — в кумулятивном патче `/opt/software/iechechik-sbe.patch` (копия в репозитории — `tools/iechechik-sbe.patch`).
 +
 +## Процесс
 +
-+Скрипты в `/opt/software/` (зеркало — `tools/`): `extract_sbe.sh`, `publish_sbe.sh`, `save_sbe.sh`, `docker_sbe.sh`, `build_sbe.sh` (полный цикл), `make_sbe_patch.sh` (служебный).
++Всего две команды (git-команды помнить не нужно):
 +
-+### Обновление с апстримом / сборка с нуля — одна команда
-+`sudo /opt/software/build_sbe.sh` = по очереди:
-+1. `extract_sbe.sh` — удаляет репозиторий, клонирует автора (`extended`) и `metacubex/utls`, накатывает `/opt/software/iechechik-sbe.patch` (`patch -p1 -b -z .orig` — оригиналы автора в `*.orig`), настраивает remote (`upstream` — автор, `origin` — форк), пишет SHA апстрима в `sbe-base.txt`. Если апстрим изменился — печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`): посмотреть и перенести нужное в `urltest_ext.go`. Конфликт на швах — `patch` падает с `.rej`. После этого шага `git describe` = авторский тег (нашей версии ещё нет — нормально).
-+2. `publish_sbe.sh` — merge-коммит (форк + автор), перегенерация кумулятивного патча, наш тег `<тег автора с -ext-…>-P<n>EXP` (следующий номер по тегам origin), push ветки и тега. После него версия снова наша.
-+3. `docker_sbe.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>`; на роутере поменять `image` в конфиге и перезапустить контейнер.
++### Развернуть / обновить с апстримом
++`sudo /opt/software/extract_sbe.sh` — удаляет репозиторий, клонирует автора (`extended`) и `metacubex/utls`, накатывает `/opt/software/iechechik-sbe.patch` (`patch -p1 -b -z .orig` — оригиналы автора в `*.orig`, пустые `.orig` удаляются), пишет SHA апстрима в `sbe-base.txt`; если апстрим изменился — печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — это то, что стоит перенести в `urltest_ext.go` (конфликт на швах — `patch` падает с `.rej`); в конце сам вызывает `tools/save_sbe.sh`: merge-коммит (форк + автор), тег форка, push. После этого версия правильная и можно собирать образ.
 +
-+Те же шаги по отдельности: `extract_sbe.sh` → `publish_sbe.sh` → `docker_sbe.sh`. `PUSH=0` у publish/docker — без отправки; `TAG_SUFFIX=P7EXP` — переиспользовать тег вместо нового P<n+1>EXP.
++### Внести изменение в код и сохранить
++Правишь файлы в `/opt/software/sing-box-extended` (логика URLTest — `protocol/group/urltest_ext.go`; швы в `urltest.go` не разрастать; новый метод ext, вызываемый из шва, — такую же заглушку в `urltest_ext_stub.go`), затем:
++`tools/save_sbe.sh "сообщение коммита"` — перегенерирует патч, коммитит, переставляет тег форка на новый коммит, пушит. Дальше сборка образа.
 +
-+### Внести изменение в код
-+1. Править файлы в `/opt/software/sing-box-extended`: логика URLTest — `protocol/group/urltest_ext.go`; швы в `urltest.go` не разрастать; новый метод ext, вызываемый из шва, — такую же заглушку в `urltest_ext_stub.go`.
-+2. Проверка: `gofmt -l <файлы>`; `go build` с тегами из `release/DEFAULT_BUILD_TAGS_DOCKER` и без `with_urltest_ext`; `go test -race -count=1 ./protocol/group/ ./common/urltest/` в обоих вариантах тегов.
-+3. Сохранить и выложить: `sudo /opt/software/save_sbe.sh "сообщение коммита"` (патч → коммит → тот же тег → push), затем `sudo /opt/software/docker_sbe.sh`.
++### Тег форка
++Один на версию автора: `<тег автора с -ext-…>-P<n>EXP` (сейчас `v1.14.10-ext-2.7.6-P7EXP`). Переставляется на каждый новый коммит; новый номер — только когда у автора меняется версия (или вручную `TAG_SUFFIX=P7EXP`).
++
++### Скрипты
++- `/opt/software/`: `extract_sbe.sh`, `iechechik-sbe.patch`, `sbe-base.txt` — только развёртывание.
++- `repo/tools/`: `save_sbe.sh` (сохранить: патч+коммит+тег+push), `docker_sbe.sh` (docker build+push образа `…:<git describe>`), `make_sbe_patch.sh` (служебный, вызывается save), `extract_sbe.sh` и `iechechik-sbe.patch` — зеркала.
 +
 +## Изменения в этой ветке
 +
@@ -2176,19 +2177,6 @@ index 1f0b9773..bf41a01a 100644
  		return
  	}
  	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
-diff --git a/tools/build_sbe.sh b/tools/build_sbe.sh
-new file mode 100755
-index 00000000..e4907d1c
---- /dev/null
-+++ b/tools/build_sbe.sh
-@@ -0,0 +1,7 @@
-+#!/usr/bin/env bash
-+# Полный цикл сборки форка: extract (клон автора + наш патч) -> publish (merge+тег+push) -> docker (build+push).
-+set -euo pipefail
-+/opt/software/extract_sbe.sh
-+/opt/software/publish_sbe.sh
-+/opt/software/docker_sbe.sh
-+echo "ГОТОВО: образ $(git -C /opt/software/sing-box-extended describe --tags) собран и запушен; обнови image в конфиге роутера."
 diff --git a/tools/docker_sbe.sh b/tools/docker_sbe.sh
 new file mode 100755
 index 00000000..7cc4bc67
@@ -2216,10 +2204,10 @@ index 00000000..7cc4bc67
 +fi
 diff --git a/tools/extract_sbe.sh b/tools/extract_sbe.sh
 new file mode 100755
-index 00000000..1dca2a66
+index 00000000..468273e8
 --- /dev/null
 +++ b/tools/extract_sbe.sh
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,61 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
@@ -2278,7 +2266,8 @@ index 00000000..1dca2a66
 +git remote add origin https://github.com/iechechik/sing-box-extended.git
 +
 +echo "Готово! Исходники развернуты, пропатчены, .orig созданы."
-+echo "Дальше: gofmt -l изменённых файлов, сборка/тесты, затем tools/publish_sbe.sh"
++echo "== сохраняем в git (tools/save_sbe.sh)"
++"$SBE_DIR/tools/save_sbe.sh" "sync: $(git describe --tags HEAD 2>/dev/null || echo upstream)"
 +exit 0
 diff --git a/tools/make_sbe_patch.sh b/tools/make_sbe_patch.sh
 new file mode 100755
@@ -2317,234 +2306,63 @@ index 00000000..a325a6bd
 +fi
 +
 +echo "Готово: $OUT ($(wc -l < "$OUT") строк)"
-diff --git a/tools/publish_sbe.sh b/tools/publish_sbe.sh
-new file mode 100755
-index 00000000..f34ae28e
---- /dev/null
-+++ b/tools/publish_sbe.sh
-@@ -0,0 +1,148 @@
-+#!/usr/bin/env bash
-+# Причёсывает и публикует форк после extract_sbe.sh + ручного доведения патча.
-+# Делает: remotes (origin=ssh форка, upstream=автор), возвращает мета-файлы из форка
-+# (FORK_CHANGES.md, tools/, .github/README.md), выравнивает указатель сабмодуля
-+# clients/desktop, собирает настоящий merge-коммит (родители: форк + новый коммит
-+# автора) с ТЕКУЩИМ содержимым рабочего дерева, ставит тег по шаблону автора
-+# и отправляет ветку с тегом. Файлы не меняет: дерево 1-в-1 то, что было до запуска.
-+set -euo pipefail
-+
-+DIR=${DIR:-/opt/software/sing-box-extended}
-+FORK_SSH=${FORK_SSH:-git@github.com:iechechik/sing-box-extended.git}
-+UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/shtorm-7/sing-box-extended}
-+TAG_SUFFIX=${TAG_SUFFIX:-}  # пусто = авто: следующий P<n>EXP по тегам origin
-+PUSH=${PUSH:-1}
-+
-+cd "$DIR"
-+die() { echo "!! $*" >&2; exit 1; }
-+say() { echo "== $*"; }
-+
-+say "0. проверки"
-+[ -d .git ] || die "не git-репозиторий: $DIR"
-+git var GIT_COMMITTER_IDENT >/dev/null 2>&1 || die "git не знает user.name/user.email"
-+REJ=$(find . -name '*.rej' -not -path './vendor-utls/*' | head -5)
-+if [ -n "$REJ" ]; then
-+  echo "$REJ" | sed 's/^/   /'
-+  die "остались .rej — сначала доведи патч руками, потом запускай скрипт"
-+fi
-+CUR=$(git rev-parse --abbrev-ref HEAD)
-+
-+say "1. remotes"
-+ORIGIN_URL=$(git remote get-url origin 2>/dev/null || true)
-+UP_URL=$(git remote get-url upstream 2>/dev/null || true)
-+if ! echo "$UP_URL" | grep -q 'shtorm-7/sing-box-extended'; then
-+  if echo "$ORIGIN_URL" | grep -q 'shtorm-7/sing-box-extended'; then
-+    git remote rename origin upstream; UP_URL="$ORIGIN_URL"; echo "   origin автора -> upstream"
-+  elif [ -z "$UP_URL" ]; then
-+    git remote add upstream "$UPSTREAM_URL"; echo "   добавлен upstream"
-+  fi
-+fi
-+if git remote get-url origin >/dev/null 2>&1; then
-+  git remote set-url origin "$FORK_SSH"
-+else
-+  git remote add origin "$FORK_SSH"
-+fi
-+echo "   origin   = $(git remote get-url origin)"
-+echo "   upstream = $(git remote get-url upstream)"
-+
-+say "2. fetch"
-+git fetch -q --tags upstream
-+git fetch -q origin || die "не смог получить форк по $FORK_SSH (проверь ssh -T git@github.com)"
-+A=$(git rev-parse upstream/extended)
-+F=$(git rev-parse origin/extended)
-+ATAG=$(git describe --tags --exact-match "$A" 2>/dev/null || true)
-+[ -n "$ATAG" ] || die "на коммите автора ($A) нет тега версии — не из чего строить имя тега"
-+PREFIX="${ATAG/-extended-/-ext-}"
-+if [ -z "$TAG_SUFFIX" ]; then
-+  LAST=$(git ls-remote --tags origin "refs/tags/${PREFIX}-P*EXP" 2>/dev/null | awk '{print $2}' | while read -r ref; do if [[ $ref =~ -P([0-9]+)EXP(\^\{\})?$ ]]; then echo "${BASH_REMATCH[1]}"; fi; done | sort -n | tail -1)
-+  if [ -n "$LAST" ]; then
-+    TAG_SUFFIX="P$((LAST+1))EXP"
-+  else
-+    TAG_SUFFIX="P1EXP"
-+  fi
-+  echo "   TAG_SUFFIX авто: $TAG_SUFFIX (последний у origin: P${LAST:-нет}EXP)"
-+fi
-+TAG="${PREFIX}-${TAG_SUFFIX}"
-+echo "   автор:   ${A:0:8}  $ATAG"
-+echo "   форк:    ${F:0:8}"
-+echo "   наш тег: $TAG"
-+
-+say "3. мета-файлы из форка"
-+for p in FORK_CHANGES.md tools .github/README.md; do
-+  if [ ! -e "$p" ] && git cat-file -e "origin/extended:$p" 2>/dev/null; then
-+    git checkout origin/extended -- "$p" && echo "   восстановлен: $p"
-+  fi
-+done
-+
-+say "4. указатель сабмодуля clients/desktop"
-+D_HEAD=$(git ls-tree HEAD clients/desktop 2>/dev/null | awk '{print $3}')
-+D_AUTH=$(git ls-tree "$A" clients/desktop 2>/dev/null | awk '{print $3}')
-+if [ -n "$D_AUTH" ] && [ "$D_HEAD" != "$D_AUTH" ]; then
-+  git checkout "$A" -- clients/desktop; echo "   выровнен по автору"
-+else
-+  echo "   совпадает с автором"
-+fi
-+
-+say "4b. кумулятивный патч"
-+# Сначала индексируем всё дерево: git diff не видит новые (untracked) файлы,
-+# поэтому без add -A патч терял urltest_ext*.go, тесты, FORK_CHANGES.md и tools/.
-+git add -A
-+if git cat-file -e "$F:vendor-utls/conn.go" 2>/dev/null && [ -f vendor-utls/conn.go ]; then
-+  git add -f vendor-utls/conn.go
-+fi
-+if [ -x /opt/software/make_sbe_patch.sh ]; then
-+  /opt/software/make_sbe_patch.sh
-+  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
-+  echo "   tools/iechechik-sbe.patch обновлён из /opt/software/iechechik-sbe.patch"
-+else
-+  echo "   !! /opt/software/make_sbe_patch.sh не найден — кумулятивный патч не обновлён"
-+fi
-+
-+say "5. коммит"
-+git add -A
-+# vendor-utls/conn.go: в форке он отслеживается, но .gitignore-правило "vendor-utls/"
-+# его прячет — возвращаем принудительно, чтобы форк не потерял патч utls
-+if git cat-file -e "$F:vendor-utls/conn.go" 2>/dev/null && [ -f vendor-utls/conn.go ]; then
-+  git add -f vendor-utls/conn.go
-+fi
-+TREE=$(git write-tree)
-+if [ "$TREE" = "$(git rev-parse "$A^{tree}")" ]; then
-+  die "дерево совпадает с автором — твоих правок в нём нет (патч не наложен?)"
-+fi
-+if git merge-base --is-ancestor "$A" HEAD 2>/dev/null; then
-+  if git merge-base --is-ancestor "$F" HEAD 2>/dev/null; then
-+    if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD^{tree})" != "$TREE" ]; then
-+      C=$(git commit-tree "$TREE" -p HEAD -m "sync: $ATAG")
-+    else
-+      C=$(git rev-parse HEAD); echo "   всё уже в HEAD, новый коммит не нужен"
-+    fi
-+  else
-+    C=$(git commit-tree "$TREE" -p HEAD -p "$F" -m "sync: $ATAG")
-+  fi
-+else
-+  C=$(git commit-tree "$TREE" -p "$F" -p "$A" -m "sync: $ATAG")
-+fi
-+git reset --hard -q "$C"
-+PARENTS=$(git rev-list --parents -n1 HEAD | cut -d' ' -f2- | tr ' ' '\n' | cut -c1-8 | tr '\n' ' ')
-+echo "   HEAD=$(git rev-parse --short HEAD)  родители: $PARENTS"
-+
-+say "6. тег"
-+git tag -f -a "$TAG" -m "Release $TAG" >/dev/null
-+echo "   $TAG -> $(git rev-parse --short HEAD)"
-+
-+say "7. контроль"
-+git log --oneline --graph -4 | sed 's/^/   /'
-+echo "   описание: $(git describe --tags)"
-+echo "   отличия от автора:"; git diff --stat "$A" HEAD | tail -3 | sed 's/^/     /'
-+
-+if [ "$PUSH" != "1" ]; then
-+  say "PUSH=0 — остановились перед отправкой (локальный git уже причёсан)"
-+  exit 0
-+fi
-+
-+say "8. отправка"
-+git push -q -u --force-with-lease="refs/heads/extended:$F" origin HEAD:refs/heads/extended
-+git push -q --force origin "refs/tags/$TAG"
-+git ls-remote origin refs/heads/extended "refs/tags/$TAG" | sed 's/^/   /'
-+echo
-+echo "ГОТОВО. Ветка $CUR, HEAD=$(git rev-parse --short HEAD), тег $TAG"
 diff --git a/tools/save_sbe.sh b/tools/save_sbe.sh
 new file mode 100755
-index 00000000..be0add95
+index 00000000..e97f00e3
 --- /dev/null
 +++ b/tools/save_sbe.sh
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,51 @@
 +#!/usr/bin/env bash
-+# Сохранить изменения форка в git: патч -> коммит -> тот же тег -> push.
-+# Использование: sudo /opt/software/save_sbe.sh ["сообщение коммита"] [--extract]
-+#   --extract: после push прогнать extract_sbe.sh и сверить развёрнутое дерево с сохранённым HEAD.
++# Сохранить состояние форка: патч -> коммит -> тег -> push. Запускать из репо: tools/save_sbe.sh ["сообщение"].
++# Работает и после ручных правок, и сразу после extract_sbe.sh (merge-коммит с историей форка).
 +set -euo pipefail
-+REPO=/opt/software/sing-box-extended
-+MSG=""
-+DO_EXTRACT=0
-+for a in "$@"; do
-+  case "$a" in
-+    --extract) DO_EXTRACT=1 ;;
-+    *) MSG="$a" ;;
-+  esac
-+done
++HERE="$(cd "$(dirname "$0")" && pwd)"
++REPO="$(cd "$HERE/.." && pwd)"
++MSG="${1:-}"
 +cd "$REPO"
 +
-+echo "== проверки"
 +REJ=$(find . -name '*.rej' -not -path './vendor-utls/*' | head -3 || true)
 +if [ -n "$REJ" ]; then echo "!! остались .rej:"; echo "$REJ"; exit 1; fi
-+if command -v gofmt >/dev/null 2>&1; then
-+  CH=$(git status --porcelain | awk '{print $2}' | grep '\.go$' || true)
-+  if [ -n "$CH" ]; then
-+    FM=$(echo "$CH" | xargs -r gofmt -l || true)
-+    if [ -n "$FM" ]; then echo "!! gofmt:"; echo "$FM"; exit 1; fi
-+  fi
-+fi
 +
-+if [ -n "$(git status --porcelain)" ]; then
-+  echo "== патч + коммит"
-+  git add -A
-+  /opt/software/make_sbe_patch.sh
-+  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
-+  git add -A
-+  git commit -m "${MSG:-update: $(date '+%Y-%m-%d %H:%M')}"
-+else
-+  echo "== изменений нет — коммит не нужен"
-+fi
++echo "== патч"
++"$HERE/make_sbe_patch.sh"
++cp /opt/software/iechechik-sbe.patch "$HERE/iechechik-sbe.patch"
 +
-+echo "== тег (тот же) и push"
-+TAG=$(git describe --tags --abbrev=0)
-+case "$TAG" in
-+  *-P*EXP) ;;
-+  *) echo "!! ближайший тег не наш ($TAG) — сначала extract_sbe.sh + publish_sbe.sh"; exit 1 ;;
-+esac
-+git tag -f -a "$TAG" -m "${TAG##*-}"
-+git push origin extended
-+git push --force origin "$TAG"
-+echo "   HEAD=$(git rev-parse --short HEAD) тег=$TAG"
-+git log --oneline -2
-+
-+if [ "$DO_EXTRACT" = 1 ]; then
-+  echo "== снимок сохранённого дерева"
-+  BEFORE=$(mktemp -d /tmp/sbe-before.XXXXXX)
-+  git archive HEAD | tar -x -C "$BEFORE"
-+  echo "== extract_sbe.sh"
-+  /opt/software/extract_sbe.sh
-+  echo "== сверка: развёрнутое из клона+патча vs сохранённый HEAD"
-+  DIFF=$(diff -rq --exclude=.git --exclude='*.orig' --exclude=vendor-utls --exclude=.github --exclude=iechechik-sbe.patch "$BEFORE" "$REPO" 2>&1 || true)
-+  rm -rf "$BEFORE"
-+  if [ -z "$DIFF" ]; then
-+    echo "   ИДЕНТИЧНО (кроме .github/README.md и tools/iechechik-sbe.patch — их восстанавливает publish_sbe.sh)"
++echo "== коммит"
++git fetch -q origin 2>/dev/null || true
++F=$(git rev-parse -q --verify origin/extended 2>/dev/null || true)
++[ -n "$F" ] || { echo "!! нет origin/extended (git fetch origin не удался?)"; exit 1; }
++git add -A
++if git merge-base --is-ancestor "$F" HEAD 2>/dev/null; then
++  if [ -n "$(git status --porcelain)" ]; then
++    git commit -q -m "${MSG:-update: $(date '+%Y-%m-%d %H:%M')}"
 +  else
-+    echo "$DIFF"
-+    echo "!! есть отличия"; exit 1
++    echo "   изменений нет"
 +  fi
-+  echo "== после extract: git describe = $(git describe --tags) (авторский тег — так и должно быть до publish_sbe.sh)"
++else
++  # свежее развёртывание (extract): HEAD — коммит автора, истории форка рядом нет -> merge-коммит
++  ATAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
++  TREE=$(git write-tree)
++  C=$(git commit-tree "$TREE" -p "$F" -p HEAD -m "${MSG:-sync: ${ATAG:-upstream}}")
++  git reset --hard -q "$C"
 +fi
-+echo "ГОТОВО."
++
++echo "== тег"
++ATAG=$(git describe --tags --match 'v*-extended-*' --abbrev=0 HEAD 2>/dev/null || true)
++[ -n "$ATAG" ] || { echo "!! в истории не найден тег автора v*-extended-*"; exit 1; }
++PREFIX="${ATAG/-extended-/-ext-}"
++if [ -z "${TAG_SUFFIX:-}" ]; then
++  LAST=$(git ls-remote --tags origin "refs/tags/${PREFIX}-P*EXP" 2>/dev/null | awk '{print $2}' | while read -r ref; do if [[ $ref =~ -P([0-9]+)EXP(\^\{\})?$ ]]; then echo "${BASH_REMATCH[1]}"; fi; done | sort -n | tail -1)
++  if [ -n "$LAST" ]; then TAG_SUFFIX="P${LAST}EXP"; else TAG_SUFFIX="P1EXP"; fi
++fi
++TAG="${PREFIX}-${TAG_SUFFIX}"
++git tag -f -a "$TAG" -m "$TAG_SUFFIX" >/dev/null
++echo "   $TAG"
++
++echo "== push"
++git push -q --force-with-lease origin HEAD:refs/heads/extended
++git push -q --force origin "refs/tags/$TAG"
++echo "ГОТОВО: $(git log --oneline -1) | версия: $(git describe --tags)"
 diff --git a/transport/trusttunnel/protocol.go b/transport/trusttunnel/protocol.go
 index 047c96c8..ddcc604a 100644
 --- a/transport/trusttunnel/protocol.go

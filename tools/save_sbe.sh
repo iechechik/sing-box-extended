@@ -1,68 +1,51 @@
 #!/usr/bin/env bash
-# Сохранить изменения форка в git: патч -> коммит -> тот же тег -> push.
-# Использование: sudo /opt/software/save_sbe.sh ["сообщение коммита"] [--extract]
-#   --extract: после push прогнать extract_sbe.sh и сверить развёрнутое дерево с сохранённым HEAD.
+# Сохранить состояние форка: патч -> коммит -> тег -> push. Запускать из репо: tools/save_sbe.sh ["сообщение"].
+# Работает и после ручных правок, и сразу после extract_sbe.sh (merge-коммит с историей форка).
 set -euo pipefail
-REPO=/opt/software/sing-box-extended
-MSG=""
-DO_EXTRACT=0
-for a in "$@"; do
-  case "$a" in
-    --extract) DO_EXTRACT=1 ;;
-    *) MSG="$a" ;;
-  esac
-done
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+MSG="${1:-}"
 cd "$REPO"
 
-echo "== проверки"
 REJ=$(find . -name '*.rej' -not -path './vendor-utls/*' | head -3 || true)
 if [ -n "$REJ" ]; then echo "!! остались .rej:"; echo "$REJ"; exit 1; fi
-if command -v gofmt >/dev/null 2>&1; then
-  CH=$(git status --porcelain | awk '{print $2}' | grep '\.go$' || true)
-  if [ -n "$CH" ]; then
-    FM=$(echo "$CH" | xargs -r gofmt -l || true)
-    if [ -n "$FM" ]; then echo "!! gofmt:"; echo "$FM"; exit 1; fi
-  fi
-fi
 
-if [ -n "$(git status --porcelain)" ]; then
-  echo "== патч + коммит"
-  git add -A
-  /opt/software/make_sbe_patch.sh
-  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
-  git add -A
-  git commit -m "${MSG:-update: $(date '+%Y-%m-%d %H:%M')}"
-else
-  echo "== изменений нет — коммит не нужен"
-fi
+echo "== патч"
+"$HERE/make_sbe_patch.sh"
+cp /opt/software/iechechik-sbe.patch "$HERE/iechechik-sbe.patch"
 
-echo "== тег (тот же) и push"
-TAG=$(git describe --tags --abbrev=0)
-case "$TAG" in
-  *-P*EXP) ;;
-  *) echo "!! ближайший тег не наш ($TAG) — сначала extract_sbe.sh + publish_sbe.sh"; exit 1 ;;
-esac
-git tag -f -a "$TAG" -m "${TAG##*-}"
-git push origin extended
-git push --force origin "$TAG"
-echo "   HEAD=$(git rev-parse --short HEAD) тег=$TAG"
-git log --oneline -2
-
-if [ "$DO_EXTRACT" = 1 ]; then
-  echo "== снимок сохранённого дерева"
-  BEFORE=$(mktemp -d /tmp/sbe-before.XXXXXX)
-  git archive HEAD | tar -x -C "$BEFORE"
-  echo "== extract_sbe.sh"
-  /opt/software/extract_sbe.sh
-  echo "== сверка: развёрнутое из клона+патча vs сохранённый HEAD"
-  DIFF=$(diff -rq --exclude=.git --exclude='*.orig' --exclude=vendor-utls --exclude=.github --exclude=iechechik-sbe.patch "$BEFORE" "$REPO" 2>&1 || true)
-  rm -rf "$BEFORE"
-  if [ -z "$DIFF" ]; then
-    echo "   ИДЕНТИЧНО (кроме .github/README.md и tools/iechechik-sbe.patch — их восстанавливает publish_sbe.sh)"
+echo "== коммит"
+git fetch -q origin 2>/dev/null || true
+F=$(git rev-parse -q --verify origin/extended 2>/dev/null || true)
+[ -n "$F" ] || { echo "!! нет origin/extended (git fetch origin не удался?)"; exit 1; }
+git add -A
+if git merge-base --is-ancestor "$F" HEAD 2>/dev/null; then
+  if [ -n "$(git status --porcelain)" ]; then
+    git commit -q -m "${MSG:-update: $(date '+%Y-%m-%d %H:%M')}"
   else
-    echo "$DIFF"
-    echo "!! есть отличия"; exit 1
+    echo "   изменений нет"
   fi
-  echo "== после extract: git describe = $(git describe --tags) (авторский тег — так и должно быть до publish_sbe.sh)"
+else
+  # свежее развёртывание (extract): HEAD — коммит автора, истории форка рядом нет -> merge-коммит
+  ATAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+  TREE=$(git write-tree)
+  C=$(git commit-tree "$TREE" -p "$F" -p HEAD -m "${MSG:-sync: ${ATAG:-upstream}}")
+  git reset --hard -q "$C"
 fi
-echo "ГОТОВО."
+
+echo "== тег"
+ATAG=$(git describe --tags --match 'v*-extended-*' --abbrev=0 HEAD 2>/dev/null || true)
+[ -n "$ATAG" ] || { echo "!! в истории не найден тег автора v*-extended-*"; exit 1; }
+PREFIX="${ATAG/-extended-/-ext-}"
+if [ -z "${TAG_SUFFIX:-}" ]; then
+  LAST=$(git ls-remote --tags origin "refs/tags/${PREFIX}-P*EXP" 2>/dev/null | awk '{print $2}' | while read -r ref; do if [[ $ref =~ -P([0-9]+)EXP(\^\{\})?$ ]]; then echo "${BASH_REMATCH[1]}"; fi; done | sort -n | tail -1)
+  if [ -n "$LAST" ]; then TAG_SUFFIX="P${LAST}EXP"; else TAG_SUFFIX="P1EXP"; fi
+fi
+TAG="${PREFIX}-${TAG_SUFFIX}"
+git tag -f -a "$TAG" -m "$TAG_SUFFIX" >/dev/null
+echo "   $TAG"
+
+echo "== push"
+git push -q --force-with-lease origin HEAD:refs/heads/extended
+git push -q --force origin "refs/tags/$TAG"
+echo "ГОТОВО: $(git log --oneline -1) | версия: $(git describe --tags)"

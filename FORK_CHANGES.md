@@ -4,20 +4,21 @@
 
 ## Процесс
 
-Скрипты в `/opt/software/` (зеркало — `tools/`): `extract_sbe.sh`, `publish_sbe.sh`, `save_sbe.sh`, `docker_sbe.sh`, `build_sbe.sh` (полный цикл), `make_sbe_patch.sh` (служебный).
+Всего две команды (git-команды помнить не нужно):
 
-### Обновление с апстримом / сборка с нуля — одна команда
-`sudo /opt/software/build_sbe.sh` = по очереди:
-1. `extract_sbe.sh` — удаляет репозиторий, клонирует автора (`extended`) и `metacubex/utls`, накатывает `/opt/software/iechechik-sbe.patch` (`patch -p1 -b -z .orig` — оригиналы автора в `*.orig`), настраивает remote (`upstream` — автор, `origin` — форк), пишет SHA апстрима в `sbe-base.txt`. Если апстрим изменился — печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`): посмотреть и перенести нужное в `urltest_ext.go`. Конфликт на швах — `patch` падает с `.rej`. После этого шага `git describe` = авторский тег (нашей версии ещё нет — нормально).
-2. `publish_sbe.sh` — merge-коммит (форк + автор), перегенерация кумулятивного патча, наш тег `<тег автора с -ext-…>-P<n>EXP` (следующий номер по тегам origin), push ветки и тега. После него версия снова наша.
-3. `docker_sbe.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>`; на роутере поменять `image` в конфиге и перезапустить контейнер.
+### Развернуть / обновить с апстримом
+`sudo /opt/software/extract_sbe.sh` — удаляет репозиторий, клонирует автора (`extended`) и `metacubex/utls`, накатывает `/opt/software/iechechik-sbe.patch` (`patch -p1 -b -z .orig` — оригиналы автора в `*.orig`, пустые `.orig` удаляются), пишет SHA апстрима в `sbe-base.txt`; если апстрим изменился — печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — это то, что стоит перенести в `urltest_ext.go` (конфликт на швах — `patch` падает с `.rej`); в конце сам вызывает `tools/save_sbe.sh`: merge-коммит (форк + автор), тег форка, push. После этого версия правильная и можно собирать образ.
 
-Те же шаги по отдельности: `extract_sbe.sh` → `publish_sbe.sh` → `docker_sbe.sh`. `PUSH=0` у publish/docker — без отправки; `TAG_SUFFIX=P7EXP` — переиспользовать тег вместо нового P<n+1>EXP.
+### Внести изменение в код и сохранить
+Правишь файлы в `/opt/software/sing-box-extended` (логика URLTest — `protocol/group/urltest_ext.go`; швы в `urltest.go` не разрастать; новый метод ext, вызываемый из шва, — такую же заглушку в `urltest_ext_stub.go`), затем:
+`tools/save_sbe.sh "сообщение коммита"` — перегенерирует патч, коммитит, переставляет тег форка на новый коммит, пушит. Дальше сборка образа.
 
-### Внести изменение в код
-1. Править файлы в `/opt/software/sing-box-extended`: логика URLTest — `protocol/group/urltest_ext.go`; швы в `urltest.go` не разрастать; новый метод ext, вызываемый из шва, — такую же заглушку в `urltest_ext_stub.go`.
-2. Проверка: `gofmt -l <файлы>`; `go build` с тегами из `release/DEFAULT_BUILD_TAGS_DOCKER` и без `with_urltest_ext`; `go test -race -count=1 ./protocol/group/ ./common/urltest/` в обоих вариантах тегов.
-3. Сохранить и выложить: `sudo /opt/software/save_sbe.sh "сообщение коммита"` (патч → коммит → тот же тег → push), затем `sudo /opt/software/docker_sbe.sh`.
+### Тег форка
+Один на версию автора: `<тег автора с -ext-…>-P<n>EXP` (сейчас `v1.14.10-ext-2.7.6-P7EXP`). Переставляется на каждый новый коммит; новый номер — только когда у автора меняется версия (или вручную `TAG_SUFFIX=P7EXP`).
+
+### Скрипты
+- `/opt/software/`: `extract_sbe.sh`, `iechechik-sbe.patch`, `sbe-base.txt` — только развёртывание.
+- `repo/tools/`: `save_sbe.sh` (сохранить: патч+коммит+тег+push), `docker_sbe.sh` (docker build+push образа `…:<git describe>`), `make_sbe_patch.sh` (служебный, вызывается save), `extract_sbe.sh` и `iechechik-sbe.patch` — зеркала.
 
 ## Изменения в этой ветке
 

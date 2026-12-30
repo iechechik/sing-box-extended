@@ -56,5 +56,6 @@ git remote rename origin upstream
 git remote add origin https://github.com/iechechik/sing-box-extended.git
 
 echo "Готово! Исходники развернуты, пропатчены, .orig созданы."
-echo "Дальше: gofmt -l изменённых файлов, сборка/тесты, затем tools/publish_sbe.sh"
+echo "== сохраняем в git (tools/save_sbe.sh)"
+"$SBE_DIR/tools/save_sbe.sh" "sync: $(git describe --tags HEAD 2>/dev/null || echo upstream)"
 exit 0
