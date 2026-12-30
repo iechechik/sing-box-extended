@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"syscall"
 
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
@@ -63,7 +64,7 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr 
 			Op:   "connect",
 			Net:  "tcp",
 			Addr: M.SocksaddrFromNetIP(netip.AddrPortFrom(tun.AddrFromAddress(remoteAddr.Addr), remoteAddr.Port)).TCPAddr(),
-			Err:  errors.New(err.String()),
+			Err:  dialError(err),
 		}
 	}
 
@@ -71,4 +72,29 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr 
 	ep.SocketOptions().SetKeepAlive(true)
 
 	return gonet.NewTCPConn(&wq, ep), nil
+}
+
+// sing-box-extended: gVisor errors are plain strings, so net.OpError cannot tell
+// a timeout from any other failure and sing-box treats an unreachable destination
+// as a dead outbound (E.IsClosedOrCanceled is false -> url-test history deleted
+// and the group switches away). Return the matching errno instead.
+func dialError(err tcpip.Error) error {
+	switch err.(type) {
+	case *tcpip.ErrTimeout:
+		return syscall.ETIMEDOUT
+	case *tcpip.ErrConnectionRefused:
+		return syscall.ECONNREFUSED
+	case *tcpip.ErrConnectionReset:
+		return syscall.ECONNRESET
+	case *tcpip.ErrHostUnreachable, *tcpip.ErrNetworkUnreachable:
+		// ICMP host/network unreachable приходит от удалённой стороны: это ошибка
+		// назначения, а не мёртвого outbound'а (EHOSTUNREACH не в dead-path, см.
+		// common/urltest.IsPathDeadDialError).
+		return syscall.EHOSTUNREACH
+	case *tcpip.ErrHostDown:
+		return syscall.EHOSTDOWN
+	case *tcpip.ErrNoNet:
+		return syscall.ENETDOWN
+	}
+	return errors.New(err.String())
 }

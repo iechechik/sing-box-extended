@@ -188,30 +188,6 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	render.NoContent(w, r)
 }
 
-func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
-	for _, memberTag := range outboundGroup.All() {
-		if memberTag == tag {
-			return true
-		}
-		member, loaded := outboundManager.Outbound(memberTag)
-		if !loaded {
-			continue
-		}
-		if group.RealTag(member, N.NetworkTCP) == tag {
-			return true
-		}
-		memberGroup, isGroup := member.(adapter.OutboundGroup)
-		if !isGroup || visited[memberTag] {
-			continue
-		}
-		visited[memberTag] = true
-		if groupContains(outboundManager, memberGroup, tag, visited) {
-			return true
-		}
-	}
-	return false
-}
-
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
@@ -232,24 +208,18 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 
 		delay, err := urltest.URLTest(ctx, url, proxy)
 		defer func() {
-			realTag := group.RealTag(proxy, N.NetworkTCP)
-			if err != nil {
-				server.urlTestHistory.DeleteURLTestHistory(realTag)
-			} else {
-				server.urlTestHistory.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+			// Ручная одиночная проба (дашборд, «Test all») — не плановая проверка:
+			// успех обновляет историю листа, ошибка историю НЕ стирает и лидера не
+			// пересчитывает. Раньше ошибка удаляла запись (лидер становился dead и
+			// группа переключалась из-за одного ручного замера), а успех дёргал
+			// PerformUpdateCheck — при обходе всех узлов лидеры мигали на шумных
+			// цифрах. Удаление мёртвых и смену лидера делают плановая проверка и
+			// ошибки дозвона реального трафика.
+			if err == nil {
+				server.urlTestHistory.StoreURLTestHistory(group.RealTag(proxy, N.NetworkTCP), &adapter.URLTestHistory{
 					Time:  time.Now(),
 					Delay: delay,
 				})
-			}
-			for _, detour := range server.outbound.Outbounds() {
-				urlTestGroup, isURLTestGroup := detour.(adapter.URLTestGroup)
-				if !isURLTestGroup {
-					continue
-				}
-				if !groupContains(server.outbound, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
-					continue
-				}
-				urlTestGroup.PerformUpdateCheck()
 			}
 		}()
 
