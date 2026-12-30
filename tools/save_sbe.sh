@@ -11,8 +11,18 @@ REJ=$(find . -name '*.rej' -not -path './vendor-utls/*' | head -3 || true)
 if [ -n "$REJ" ]; then echo "!! остались .rej:"; echo "$REJ"; exit 1; fi
 
 echo "== патч"
+git add -A
 "$HERE/make_sbe_patch.sh"
-cp /opt/software/iechechik-sbe.patch "$HERE/iechechik-sbe.patch"
+PATCH=/opt/software/iechechik-sbe.patch
+PREV="$HERE/iechechik-sbe.patch"
+grep -q '^diff --git a/protocol/group/urltest_ext.go ' "$PATCH" || { echo "!! в патче нет protocol/group/urltest_ext.go (патч неполный)"; exit 1; }
+if [ -f "$PREV" ]; then
+  OLDL=$(wc -l < "$PREV"); NEWL=$(wc -l < "$PATCH")
+  if [ "$OLDL" -gt 0 ] && [ "$NEWL" -lt $((OLDL * 7 / 10)) ]; then
+    echo "!! патч усох: $OLDL -> $NEWL строк — прерываю"; exit 1
+  fi
+fi
+cp "$PATCH" "$PREV"
 
 echo "== коммит"
 git fetch -q origin 2>/dev/null || true

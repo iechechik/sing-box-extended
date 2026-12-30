@@ -10,6 +10,8 @@ MY_CONN="$SBE_DIR/vendor-utls/conn.go"
 cd "$SBE_DIR"
 
 echo "=> Генерируем диффы для основного кода (сравнение с upstream)..."
+# Новые (untracked) файлы git diff не видит: помечаем их intent-to-add
+git add -N -- . ':(exclude)vendor-utls' ':(exclude)*.orig' ':(exclude)*.rej' 2>/dev/null || true
 # Сравниваем с upstream (чистый код автора), исключаем мусор
 git diff upstream/extended -- . \
   ':!*.orig' \

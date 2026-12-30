@@ -6,6 +6,18 @@ PATCH_FILE="/opt/software/iechechik-sbe.patch"
 BASE_FILE="/opt/software/sbe-base.txt"
 BASE_FILES="protocol/group/urltest.go common/urltest/ option/group.go"
 
+# 0. Предохранитель: не терять несохранённое/неотправленное (обходится FORCE=1)
+if [ -d "$SBE_DIR/.git" ] && [ "${FORCE:-0}" != "1" ]; then
+  DIRTY=$(cd "$SBE_DIR" && git status --porcelain | head -5 || true)
+  AHEAD=$(cd "$SBE_DIR" && git log --oneline origin/extended..HEAD 2>/dev/null | head -5 || true)
+  if [ -n "$DIRTY" ] || [ -n "$AHEAD" ]; then
+    echo "!! в $SBE_DIR есть несохранённое или неотправленное:"
+    [ -n "$DIRTY" ] && echo "$DIRTY"
+    [ -n "$AHEAD" ] && echo "$AHEAD"
+    echo "   сначала tools/save_sbe.sh; либо запусти с FORCE=1"; exit 1
+  fi
+fi
+
 # 1. Сносим старую директорию
 rm -rf "$SBE_DIR"
 
@@ -43,10 +55,17 @@ if [ ! -f "$PATCH_FILE" ]; then
   exit 1
 fi
 echo "=> Применяем патч $PATCH_FILE с сохранением .orig..."
-if ! patch -p1 -b -z .orig < "$PATCH_FILE"; then
+PATCH_LOG=$(mktemp /tmp/sbe-patch.XXXXXX.log)
+if ! patch -p1 -F1 -b -z .orig < "$PATCH_FILE" > "$PATCH_LOG" 2>&1; then
+  tail -20 "$PATCH_LOG"
   echo "!! патч не лёг (см. *.rej) — вероятно конфликт на строках швов urltest.go"
   exit 1
 fi
+if grep -qiE 'fuzz|offset' "$PATCH_LOG"; then
+  echo "!! ВНИМАНИЕ: patch применился с fuzz/offset — проверь файлы:"
+  grep -iE 'fuzz|offset' "$PATCH_LOG"
+fi
+rm -f "$PATCH_LOG"
 find . -name '*.orig' -size 0 -delete   # patch -b создаёт пустые .orig для новых файлов — не нужны
 ln -sf ../FORK_CHANGES.md .github/README.md   # README репозитория (в патч .github не входит)
 echo "$NEW" > "$BASE_FILE"

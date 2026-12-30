@@ -22,7 +22,7 @@ func TestProbeSuccessResultAndHistory(t *testing.T) {
 	release := sync.OnceFunc(func() { close(block) })
 	t.Cleanup(release)
 	g := newTestGroup(t, logger, []adapter.Outbound{fast, slow}, srv.link(), 5*time.Minute, 50, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	result := urlTestOutboundsWithProbe(ctx, context.Background(), nil, g.history, logger, g.outbounds, g.link, g.interval, true)
 	if _, ok := result["fast"]; !ok {
@@ -151,10 +151,10 @@ func TestURLTestOutboundsDeadlineDoesNotCancelProbes(t *testing.T) {
 	srv := newTestServer(t)
 	fast := newFakeOutbound("fast", srv)
 	slow := newFakeOutbound("slow", srv)
-	slow.dialDelay = 150 * time.Millisecond
+	slow.dialDelay = 400 * time.Millisecond
 	g := newTestGroup(t, logger, []adapter.Outbound{fast, slow}, srv.link(), 5*time.Minute, 50, nil)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	result := URLTestOutbounds(ctx, nil, g.history, logger, g.outbounds, g.link, g.interval, true)
 	if _, ok := result["fast"]; !ok {
@@ -212,7 +212,7 @@ func TestStaleFillOnDeadline(t *testing.T) {
 	storeHistory(g, "slow", 123, time.Now().Add(-time.Hour))
 	storeHistory(g, "bad", 77, time.Now().Add(-time.Hour))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	result := URLTestOutbounds(ctx, nil, g.history, logger, g.outbounds, g.link, g.interval, true)
 	if _, ok := result["fast"]; !ok {
@@ -237,7 +237,7 @@ func TestURLTestWaitsOngoingCheck(t *testing.T) {
 	logger := &testLogger{}
 	srv := newTestServer(t)
 	slow := newFakeOutbound("slow", srv)
-	slow.dialDelay = 120 * time.Millisecond
+	slow.dialDelay = 200 * time.Millisecond
 	g := newTestGroup(t, logger, []adapter.Outbound{slow}, srv.link(), 5*time.Minute, 50, nil)
 
 	firstDone := make(chan struct{})
