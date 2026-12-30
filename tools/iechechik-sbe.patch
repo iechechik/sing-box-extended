@@ -32,101 +32,69 @@ index bda283a8..de5c7424 100644
 +
 diff --git a/FORK_CHANGES.md b/FORK_CHANGES.md
 new file mode 100644
-index 00000000..8dd9fffe
+index 00000000..ca16542a
 --- /dev/null
 +++ b/FORK_CHANGES.md
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,59 @@
 +# Личный форк sing-box-extended
 +
-+Этот репозиторий является форком [shtorm-7/sing-box-extended](https://github.com/shtorm-7/sing-box-extended) и содержит локальные модификации для личного использования.
++Форк [shtorm-7/sing-box-extended](https://github.com/shtorm-7/sing-box-extended) (ветка `extended`) с локальными модификациями для личного использования. Все изменения форка — в кумулятивном патче `/opt/software/iechechik-sbe.patch` (копия в репозитории — `tools/iechechik-sbe.patch`).
 +
-+## Что добавлено в этой ветке
++## Процесс
 +
-+1. **UTLS (`vendor-utls`)**:
-+   - Добавлен метод `FreeBuffers()` в `vendor-utls/conn.go` для освобождения памяти после закрытия соединения.
-+   - Использование этого метода в `common/tls/reality_server.go` при закрытии `realityConnWrapper`.
++Скрипты в `/opt/software/` (зеркало — `tools/`): `extract_sbe.sh`, `publish_sbe.sh`, `save_sbe.sh`, `docker_sbe.sh`, `build_sbe.sh` (полный цикл), `make_sbe_patch.sh` (служебный).
 +
-+2. **URLTest**:
-+   - Добавлена поддержка `penalties` в `URLTestOutboundOptions` (`option/group.go`) и логика учета штрафов в `protocol/group/urltest.go`.
++### Обновление с апстримом / сборка с нуля — одна команда
++`sudo /opt/software/build_sbe.sh` = по очереди:
++1. `extract_sbe.sh` — удаляет репозиторий, клонирует автора (`extended`) и `metacubex/utls`, накатывает `/opt/software/iechechik-sbe.patch` (`patch -p1 -b -z .orig` — оригиналы автора в `*.orig`), настраивает remote (`upstream` — автор, `origin` — форк), пишет SHA апстрима в `sbe-base.txt`. Если апстрим изменился — печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`): посмотреть и перенести нужное в `urltest_ext.go`. Конфликт на швах — `patch` падает с `.rej`. После этого шага `git describe` = авторский тег (нашей версии ещё нет — нормально).
++2. `publish_sbe.sh` — merge-коммит (форк + автор), перегенерация кумулятивного патча, наш тег `<тег автора с -ext-…>-P<n>EXP` (следующий номер по тегам origin), push ветки и тега. После него версия снова наша.
++3. `docker_sbe.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>`; на роутере поменять `image` в конфиге и перезапустить контейнер.
 +
-+3. **TrustTunnel**:
-+   - В `transport/trusttunnel/protocol.go` добавлена защита от повторного закрытия соединения (`sync.Once`), предотвращающая панику при `Close()`.
++Те же шаги по отдельности: `extract_sbe.sh` → `publish_sbe.sh` → `docker_sbe.sh`. `PUSH=0` у publish/docker — без отправки; `TAG_SUFFIX=P7EXP` — переиспользовать тег вместо нового P<n+1>EXP.
 +
-+4. **Docker**:
-+   - `Dockerfile`: жестко зашит вызов команды `sing-box run -c /etc/sing-box/config.json` для предотвращения ошибки в конфиге VyOS (не мешает, если аргументы переданы при запуске).
-+   - Изменен `release/DEFAULT_BUILD_TAGS_DOCKER` под нужды личной сборки (удалены неиспользуемые теги).
++### Внести изменение в код
++1. Править файлы в `/opt/software/sing-box-extended`: логика URLTest — `protocol/group/urltest_ext.go`; швы в `urltest.go` не разрастать; новый метод ext, вызываемый из шва, — такую же заглушку в `urltest_ext_stub.go`.
++2. Проверка: `gofmt -l <файлы>`; `go build` с тегами из `release/DEFAULT_BUILD_TAGS_DOCKER` и без `with_urltest_ext`; `go test -race -count=1 ./protocol/group/ ./common/urltest/` в обоих вариантах тегов.
++3. Сохранить и выложить: `sudo /opt/software/save_sbe.sh "сообщение коммита"` (патч → коммит → тот же тег → push), затем `sudo /opt/software/docker_sbe.sh`.
 +
-+5. **URLTest — выбор лучшего outbound, notice-лог смены лидера и версия в строке старта** (`protocol/group/urltest.go`, `box.go`):
-+   - `Select` находит настоящий минимум `effectiveDelay` (с учётом `penalties`) среди outbound'ов с историей и переключается на него, только если он лучше текущего лидера больше чем на `tolerance`; если у лидера нет истории замеров (например, после ошибки дозвона) или его больше нет в группе — берётся минимум; если истории нет ни у кого — первый outbound, поддерживающий сеть (как и раньше). Раньше цикл в `Select` брал первого кандидата, прошедшего порог `tolerance` относительно текущего, из-за чего выбор зависел от порядка outbound'ов в группе и лидер мог быть хуже минимума (в пределах `tolerance`);
-+   - при смене выбранного outbound пишется NOTICE-строка (префикс логгера `outbound/urltest[<группа>]`):
-+     `<old> (Nms) -> <new> (Nms) (<причина>), alive N/M[, dead: tag, ...]`;
-+     если слоты TCP и UDP выбрали одного и того же нового лидера — одна строка без пометки сети; если разных — `<old> (Nms) -> tcp:<new1> (Nms), udp:<new2> (Nms)`; если старые тоже были разные — `tcp:<old1> (Nms) -> <new1> (Nms); udp:<old2> (Nms) -> <new2> (Nms)`; `-` означает отсутствие замера;
-+   - причина: `scheduled check` — плановый замер и пересчёт (в т.ч. замер группы через Clash API); `forced check` — замер отдельного узла через Clash API (дашборд) или ошибка дозвона routed-соединения (`route/conn.go`); `dial failure` — ошибка дозвона в `DialContext`/`ListenPacket` самой группы;
-+   - в `performUpdateCheck` действует условие `exists`: если истории замеров нет вовсе (все замеры пропали), лидер остаётся прежним, а не берётся первый из списка (как было до 2.7.4);
-+   - в строку старта добавлена версия: `sing-box started (0.40s) version <версия>`;
-+   - в раунде до 16 параллельных замеров (`WithConcurrencyNum[any](16)` вместо 10) — чтобы за один проход проверялись все outbound'ы групп с >10 участниками;
-+   - внеплановая проба outbound не используется: поведение при ошибке дозвона как в апстриме (удаление истории и пересчёт).
++## Изменения в этой ветке
 +
-+6. **URLTest: ошибки дозвона не должны «убивать» outbound** (`transport/wireguard/device_stack_gonet.go`, `protocol/group/urltest.go`, `route/conn.go`, `common/urltest/dialerror_unix.go`, `common/urltest/dialerror_other.go`):
-+   - **gVisor → errno**: ошибки connect из gVisor-стека wireguard/awg (`*tcpip.ErrTimeout`, `ErrConnectionRefused`, `ErrConnectionReset`, `ErrHostUnreachable`, `ErrNetworkUnreachable`) маппятся в соответствующие `syscall.Errno` вместо `errors.New(err.String())`; у `net.OpError` снова работают `Timeout()`/`Temporary()`, и таймаут дозвона к недостижимой цели распознаётся `E.IsClosedOrCanceled(err)` → история outbound'а не стирается;
-+   - **dead-path только по-настоящему мёртвый путь**: в `URLTest.DialContext`/`ListenPacket` и `route/conn.go:deleteURLTestHistory` вместо `!E.IsClosedOrCanceled(err)` используется `urltest.IsPathDeadDialError(err)` (`common/urltest/dialerror_unix.go`): история удаляется только для локальных `ENETUNREACH`/`EHOSTDOWN`/`ENETDOWN` (`EHOSTUNREACH` убран в п. 8); `ECONNREFUSED`/`ECONNRESET`/timeout/cancel — нет (раньше одна цель, ответившая RST, стирала историю выбранного outbound и вызывала пересчёт/переключение группы, например awg → другой узел); на `!unix` — прежнее поведение (`dialerror_other.go`).
++1. **UTLS (`vendor-utls`)**: метод `FreeBuffers()` в `vendor-utls/conn.go` (освобождение памяти при закрытии соединения) и его вызов в `common/tls/reality_server.go`.
++2. **TrustTunnel**: в `transport/trusttunnel/protocol.go` защита от повторного `Close()` (`sync.Once`).
++3. **Docker**: `Dockerfile` — зашит запуск `sing-box run -c /etc/sing-box/config.json`; `release/DEFAULT_BUILD_TAGS_DOCKER` — набор тегов под личную сборку (+ `with_urltest_ext`).
++4. **URLTest — penalties**: поле `Penalties` в `URLTestOutboundOptions` (`option/group.go`), учёт штрафа в `urltest_ext.go` (`effectiveDelay`, `Select`).
++5. **URLTest — выбор лидера и журнал**:
++   - `Select`: минимум `effectiveDelay` среди outbound'ов с историей; переключение только если новый лучше текущего лидера больше чем на `tolerance`; если истории нет у кого-либо — первый outbound, поддерживающий сеть (`exists=false`), а при пустой истории у всех лидер не меняется;
++   - при смене — NOTICE `outbound/urltest[<группа>]`: `<old> (Nms) -> <new> (Nms) (<причина>), alive N/M[, dead: tag, …]`; одинаковый выбор TCP и UDP — одна строка без сети, разные — `tcp:…, udp:…`; `-` — нет замера; причины: `scheduled check`, `forced check` (ручной/UI-замер, пересчёт `PerformUpdateCheck`), `dial failure`;
++   - версия в строке старта (`box.go`): `sing-box started (…) version <версия>`;
++   - до 16 параллельных проб за раунд.
++6. **URLTest — ошибки дозвона**:
++   - gVisor-ошибки connect → `syscall.Errno` (`transport/wireguard/device_stack_gonet.go`), у `net.OpError` снова работают `Timeout()`/`Temporary()`;
++   - `common/urltest/dialerror_unix.go` (`IsPathDeadDialError`): dead-path — только локальные `EHOSTDOWN`/`ENETDOWN`/`ENETUNREACH` (`EHOSTUNREACH` — ошибка назначения); используется в шве `handleDialError` и в `route/conn.go`;
++   - страйки дозвона (`urlTestExt.dialFails`): отмена/дедлайн вызывающего не считаются (`ctx.Err()`, `E.IsCanceled`), таймаут/EOF/refused/reset — считаются; ≥3 за 15 c и не чаще раза в 30 c — одиночная проба `probeDeadCandidate`: успех → сброс счётчика, провал → удаление истории + пересчёт (`dial failure`); `EHOSTUNREACH`/refused — только страйк;
++   - на `!unix` (`dialerror_other.go`) — как в апстриме (dead-path любая не-cancel ошибка), страйки не работают, при старте Warn.
++7. **URLTest — надёжность проб и групповые тесты**:
++   - идущая проверка: `urlTest` ждёт её завершения и отдаёт текущие замеры из истории;
++   - retry 1.5 c — только для outbound'ов с историей; история удаляется только в плановой проверке, ручной тест (`force=true`) её не трогает;
++   - `probeCtx` (жизнь группы/сервиса) отдельно от `ctx` запроса; для селекторного `URLTestOutbounds` — `context.WithoutCancel(ctx)`: дедлайн запроса даёт частичный снимок, пробы дозавершаются в фоне (15 c на попытку);
++   - успешный замер пишется в историю сразу, удаления — в конце батча; упавшие (после retry) в снимке не маскируются (`failed`), не успевшие получают прошлое значение из истории (stale-fill);
++   - свежесть плановой проверки — `interval/2`; перемер выброса (>2× прошлого) и на холодном старте (`prev == nil`), берётся минимум;
++   - вложенные urltest-группы пробуются в том же батче (дедуп `b.checked`);
++   - jitter плановых проверок (`PostStart`/`loopCheck`): `min(10 c, 0.5 c × число участников)`; UI — без джиттера.
++8. **Clash API**: одиночная проба `/proxies/<tag>/delay` (`experimental/clashapi/proxies.go`) больше не удаляет историю при ошибке и не вызывает `PerformUpdateCheck`; удалена неиспользуемая `groupContains`.
++9. **Швы под апстрим (рефакторинг)**: вся логика URLTest — в `protocol/group/urltest_ext.go` (`//go:build with_urltest_ext`), стаб — `urltest_ext_stub.go` (`//go:build !with_urltest_ext`), платформенный Warn — `urltest_ext_platform_{unix,other}.go`; `urltest.go` — апстрим + швы (`+26/−2`):
 +
-+7. **URLTest: надёжные пробы и групповые проверки** (`protocol/group/urltest.go`):
-+   - **ожидание идущей проверки**: `URLTestGroup.urlTest` при уже идущей проверке (scheduled или чужой запрос) не возвращает пустую карту, а ждёт её завершения (`checkDone`, с уважением к ctx) и отдаёт текущие замеры из истории (`currentDelays()`); поля `checkDone chan struct{}`, `checkAccess sync.Mutex`;
-+   - **retry**: при ошибке пробы outbound'а — пауза `urlTestRetryDelay` (1.5 c) и вторая попытка (только для outbound'ов с историей, см. п. 8); только вторая неудача считается недоступностью; history удаляется только в плановой проверке (`force=false`), ручной/UI-тест (`force=true`) замеры обновляет, но состояние группы не меняет;
-+   - **partial-ответ на дедлайне**: пробы идут под `probeCtx` — контекст жизни группы/сервиса (не рвутся при отмене запроса; см. п. 8), таймаут попытки `C.TCPTimeout` (15 c); `urlTestOutbounds` ждёт `b.Wait()` или `ctx.Done()` и отдаёт снимок готового; незавершённые пробы дозавершаются в фоне и обновляют history (`UpdateURLTestHistory` + `NotifyUpdated` в горутине);
-+   - **перемер выбросов**: если замер > 2× прошлого значения из истории (`urlTestSpikeFactor = 2`) — один дополнительный замер, берётся минимум (шум пробы односторонний: очередь/CPU; одиночные пробы давали 30–100 мс с выбросами до 400–850);
-+   - **рекурсия вложенных urltest-групп**: в `urlTestBatch.test` член-`*URLTest` больше не запускает отдельный `nested.group.urlTest`/свой batch, а пробует свои листья в том же batch (`b.checked` дедуплицирует: у селектора `proxy_tun1` 23 члена, но 22 уникальных листа, а не 33 пробы); значение самой группы берётся из истории;
-+   - **stale-fill**: в снимке ответа (в т.ч. на дедлайне) для отсутствующих листьев подставляется последнее значение из истории (если есть; упавшие пробы не маскируются — см. п. 8);
-+   - **jitter плановых проверок**: `jitteredCheck` для `PostStart` и тика `loopCheck` — случайная задержка `min(10 c, 0.5 c × число участников группы)` перед `CheckOutbounds` (группы не бьют залпом по VPS); UI-путь (`/group/.../delay`, `RunOutbound`) идёт без джиттера.
++| апстрим (`urltest.go`) | форк (`urltest_ext.go`) | как перекрыто |
++|---|---|---|
++| `URLTestGroup.Select` | `urlTestExt.Select` | ранний выход `if g.ext != nil` |
++| `URLTestGroup.urlTest` | `urlTestExt.urlTest` | ранний выход |
++| `URLTestGroup.performUpdateCheck` | `urlTestExt.performUpdateCheck*` | ранний выход |
++| `URLTestOutbounds`, `urlTestOutbounds`, `urlTestBatch.test` | `urlTestOutboundsExt`, `urlTestOutboundsWithProbe`, `urlTestExtBatch.test/runProbe` | развилка по `urlTestExtEnabled` |
++| `PostStart`, `loopCheck` | `scheduledCheck` | замена вызова `CheckOutbounds` |
++| `DialContext`, `ListenPacket` | `noteDialSuccess`, `handleDialError` | точечные вставки; тело апстрима живое |
 +
-+8. **URLTest: правки по ревью — счётчик ошибок дозвона, честный stale-fill, время жизни проб** (`protocol/group/urltest.go`, `common/urltest/dialerror_unix.go`, `transport/wireguard/device_stack_gonet.go`):
-+   - **быстрый failover при «не-dead-path» ошибках**: в `URLTestGroup` — `dialFails[tag] = {count, since, lastProbe}`; в `URLTest.DialContext`/`ListenPacket` при ошибке (не dead-path, не canceled) → `noteDialFailure` (+1), на успехе → `noteDialSuccess` (сброс); при ≥3 ошибок подряд за 15 c (`urlTestDialFailThreshold`, `urlTestDialFailWindow`) и не чаще раза в 30 c (`urlTestDialFailCooldown`) — фоновая одиночная проба outbound'а (`probeDeadCandidate`, gstatic, `C.TCPTimeout`): успех → сброс счётчика, провал → удаление history + `performUpdateCheck("dial failure")`. Одна недоступная цель (refused/reset/timeout) больше не выбивает живой outbound, но мёртвый VPS/блокировка обнаруживаются за секунды, а не до 5 минут;
-+   - **dead-path — только локальная авария**: из `IsPathDeadDialError` убран `EHOSTUNREACH` (ICMP от удалённой стороны — ошибка назначения); остались `EHOSTDOWN`/`ENETDOWN`/`ENETUNREACH`;
-+   - **gVisor → errno**: `ErrHostUnreachable`/`ErrNetworkUnreachable` → `EHOSTUNREACH` (обычная ошибка, не dead-path); `ErrHostDown` → `EHOSTDOWN`, `ErrNoNet` → `ENETDOWN` (`ErrNoRoute` в этой версии gVisor отсутствует);
-+   - **`failed`-множество**: проба, упавшая после retry, помечается `b.failed[tag]`; stale-fill не подставляет прошлое значение упавшим в UI-тесте (`force=true`, где history не удаляется) — они остаются пустыми;
-+   - **`probeCtx` — отдельный параметр `urlTestOutbounds`**: для групп — `g.ctx` (время жизни группы; пробы не рвутся при отмене запроса, но прекращаются при остановке группы/sing-box, и `case <-b.probeCtx.Done()` в паузе перед retry снова достижим), для `URLTestOutbounds` (селекторный путь) — `context.WithoutCancel(ctx)`: дедлайн запроса ограничивает только снимок ответа, пробы дозавершаются под своим 15-секундным таймаутом;
-+   - **retry только для живых**: повторная попытка — только если у outbound'а уже была история (`prev != nil`); для мёртвого (без истории) второй 15-секундный заход не делается (медленный `olg-hy2` больше не тянет раунд ~31 c);
-+   - **успешные замеры пишутся в history сразу** (`UpdateURLTestHistory` + `NotifyUpdated` из горутины пробы), в конце батча применяются только удаления (`deleted`);
-+   - **причина пересчёта**: `performUpdateCheck` получает `"forced check"` при `force=true` (UI/ручной) и `"scheduled check"` при плановом.;
-+   - **таймауты и EOF считаются отказами дозвона**: `noteDialFailure(ctx, …)` отбрасывает только отмену/дедлайн самого вызывающего (`ctx.Err() != nil || E.IsCanceled(dialErr)`); раньше `E.IsClosedOrCanceled` включал `IsTimeout` и `IsClosed` (EOF), поэтому типичные симптомы мёртвого VPS/блокировки (зависший connect) в счётчик не попадали, а счётчик срабатывал только на refused/reset;
-+   - **отменённая проба — не отказ outbound'а**: в ветке ошибки `if b.probeCtx.Err() != nil { return nil, nil }` стоит до `b.failed[tag] = true` и добавления в `deleted` (пробы, отменённые контекстом проб, не помечаются упавшими);
-+   - **свежесть для плановых проверок — `interval/2`** (было `interval`): тик и «свежесть» стояли на одной границе (проба завершается на несколько секунд позже старта раунда), из-за чего часть outbound'ов пропускалась через раунд (~10 мин); ручной/UI-тест по-прежнему идёт с `force=true` мимо этого порога;
-+   - **перемер на холодном старте**: при `prev == nil` (истории нет — после рестарта) успешный замер тоже перемеряется один раз и берётся минимум (как при выбросе > 2× прошлого), чтобы одиночный всплеск не стал единственным замером на весь интервал.
-+9. **Clash API: ручная одиночная проба `/proxies/<tag>/delay` не ломает историю и не меняет лидера** (`experimental/clashapi/proxies.go`, `getProxyDelay`):
-+   - при ошибке пробы история листа больше НЕ удаляется (раньше `DeleteURLTestHistory(realTag)` → лидер оставался «без истории»/dead и группа переключалась из-за одного ручного замера; при «Test all» под нагрузкой часть проб падала по таймауту и группы прыгали);
-+   - убран вызов `PerformUpdateCheck()` после одиночной пробы — успешный замер по-прежнему пишется в историю (`StoreURLTestHistory`), но лидер не пересчитывается: «Test all»/клик по узлу в дашборде больше не перекидывают группы на шумных цифрах;
-+   - плановые проверки, dial-failure-логика и групповой тест `/group/<g>/delay` (меряет все листья разом и пересчитывает честно) не изменены; неиспользуемая функция `groupContains` удалена.
-+
-+10. **Рефакторинг URLTest под лёгкий мерж с апстримом** (`protocol/group/urltest.go` — только швы; новые `protocol/group/urltest_ext.go` (`//go:build with_urltest_ext`), `protocol/group/urltest_ext_stub.go` (`//go:build !with_urltest_ext`), `protocol/group/urltest_ext_platform_{unix,other}.go`; тег `with_urltest_ext` в `release/DEFAULT_BUILD_TAGS_DOCKER`):
-+   - вся форк-логика (jitter, Select с penalties/tolerance, batch с retry/stale-fill/спайк-перемером, dialFails/проба/страйки, performUpdateCheck с reason и notice-логом, currentDelays, describe*) перенесена в urltest_ext.go без изменения алгоритма;
-+   - в urltest.go остались швы: поля `penalties` и `ext *urlTestExt`, строка в `NewURLTest`, attach `group.ext = newURLTestExt(...)` в `Start`, ранние делегирования в `Select`/`urlTest`/`performUpdateCheck`, `scheduledCheck` в `PostStart`/`loopCheck`, развилка в `URLTestOutbounds` по `urlTestExtEnabled`; в `DialContext`/`ListenPacket` — только вставленные строки (`noteDialSuccess` на успехе и `handleDialError` перед upstream-проверкой), тела апстрима живы; `NewURLTestGroup` — как у автора;
-+   - без тега `with_urltest_ext` собирается чистый upstream-алгоритм (стаб); в журнале при старте одна строка: `urltest: extended algorithm (with_urltest_ext)` или `urltest: upstream algorithm (built without with_urltest_ext)`; в стабе при заданных penalties — Warn `penalties ignored: built without with_urltest_ext`; на `!unix` — Warn `dial-failure strikes are disabled on this platform` (Windows-коды ошибок не реализованы; там `dialerror_other.go` считает dead-path любую ошибку);
-+   - карта перекрытых функций (апстрим изменил левое → решить, нужно ли то же в правом):
-+     | апстрим (urltest.go) | форк (urltest_ext.go) | как перекрыто |
-+     |---|---|---|
-+     | `URLTestGroup.Select` | `urlTestExt.Select` | ранний выход `if g.ext != nil` |
-+     | `URLTestGroup.urlTest` | `urlTestExt.urlTest` | ранний выход |
-+     | `URLTestGroup.performUpdateCheck` | `urlTestExt.performUpdateCheck*` | ранний выход |
-+     | `URLTestOutbounds`, `urlTestOutbounds`, `urlTestBatch.test` | `urlTestOutboundsExt`, `urlTestOutboundsWithProbe`, `urlTestExtBatch.test/runProbe` | развилка по `urlTestExtEnabled` |
-+     | `PostStart`, `loopCheck` | `scheduledCheck` | замена вызова `CheckOutbounds` |
-+     | `DialContext`, `ListenPacket` | `noteDialSuccess`, `handleDialError` | точечные швы; тело апстрима живое |
-+   - обновление с апстримом — через `extract_sbe.sh`: после клона он сравнивает HEAD автора с `/opt/software/sbe-base.txt` и печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — что перенести в urltest_ext.go; если автор задел строки швов, `patch` упадёт с `.rej`. После успешного развёртывания `tools/publish_sbe.sh` делает merge-коммит (форк + автор), сам обновляет кумулятивный патч, ставит следующий тег `…-P<n>EXP` и пушит; `tools/docker_sbe.sh` собирает и пушит образ с этим тегом.
-+11. **Тесты URLTest** (`protocol/group/urltest_ext_test.go`, `urltest_ext_probe_test.go`, `urltest_ext_helpers_test.go` — `//go:build with_urltest_ext`; `protocol/group/urltest_ext_stub_test.go` — `//go:build !with_urltest_ext`; `common/urltest/dialerror_unix_test.go` — `//go:build unix`):
-+   - уровень 1 (без сети): гистерезис Select/tolerance, penalties (включая ограничение 65535 и неизвестный тег), выбор без истории (`exists=false`), Notice в performUpdateCheck (первый выбор без лога, обобщение TCP+UDP, смена только TCP, `alive N/M, dead: ...`), неизменность лидера при пустой истории, страйки noteDialFailure (порог 3 / окно 15 c / cooldown 30 c / сброс успехом), классификация ошибок дозвона (отмена вызывающего не считается; timeout/EOF/refused/reset считаются), handleDialError (dead-path → удаление истории + перепроверка `dial failure`; EHOSTUNREACH/refused → только страйк; nil-приёмник → false), IsPathDeadDialError (EHOSTDOWN/ENETDOWN/ENETUNREACH true; EHOSTUNREACH/refused/timeout/EOF/cancel/nil false);
-+   - уровень 2 (стенд: httptest-сервер 204 + фейковый outbound, дозвон до сервера; управляемые задержка / первые N ошибок / блокировка до отмены ctx): запись замера в history сразу, retry только у outbound'ов с историей, перемер выброса (>2× прошлого) и холодного старта (`prev == nil`), force=true не удаляет историю упавшего vs force=false удаляет, свежесть `interval/2`, регрессии отмены запроса (`WithoutCancel`) и отмены `probeCtx` (проверка `probeCtx.Err()`), stale-fill (прошлый замер для не успевшего; упавший не маскируется), ожидание идущей проверки (`currentDelays`);
-+   - не покрыто: вложенная urltest-группа (дедуп `b.checked`) — нужен стенд с OutboundManager;
-+   - ради тестируемости (без изменения поведения): `urlTestRetryDelay` из `const` в `var`; поле `urlTestExt.probe` (по умолчанию `probeDeadCandidate`) — чтобы считать запуски одиночной пробы;
-+   - запуск: `go test -race -count=1 ./protocol/group/ ./common/urltest/` (сборка без тега — тесты стаба и dialerror) и то же с `-tags with_gvisor,with_urltest_ext`; проверено, что тесты регрессий падают при возврате `ctx` вместо `context.WithoutCancel(ctx)` и при снятии проверки `probeCtx.Err()`.
-+
-+## Инструменты
-+
-+В папке `tools/` находятся скрипты для развертывания и обновления:
-+- `extract_sbe.sh` — полная переустановка с нуля (клонирование автора, применение патча, создание `.orig`).
-+- `update_sbe.sh` — обновление через git (слияние с upstream).
-+- `make_sbe_patch.sh` — создание кумулятивного патча.
-+- `publish_sbe.sh` — после extract/доводки: merge-коммит (форк + автор), обновление кумулятивного патча (`make_sbe_patch.sh`), авто-тег `…-P<n>EXP` (следующий номер по тегам origin), push ветки и тега (`PUSH=0` — без отправки).
-+- `docker_sbe.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>` (`PUSH=0` — только собрать).
++   В журнале при старте: `urltest: extended algorithm (with_urltest_ext)` или `urltest: upstream algorithm (built without with_urltest_ext)`; в стабе при заданных penalties — Warn `penalties ignored`; без тега собирается чистый апстрим.
++10. **Тесты** (`protocol/group/urltest_ext*_test.go` с тегом `with_urltest_ext`, стаб-тест без тега, `common/urltest/dialerror_unix_test.go`; не покрыта вложенная urltest-группа): гистерезис, penalties, выбор без истории, Notice-лог, страйки, классификация ошибок, `handleDialError`, `IsPathDeadDialError`; стенд httptest + фейковый outbound: запись в history сразу, retry только с историей, перемер, force/удаление, свежесть, регрессии `WithoutCancel`/`probeCtx`, stale-fill, ожидание идущей проверки. Запуск: `go test -race -count=1 ./protocol/group/ ./common/urltest/` и то же с `-tags with_gvisor,with_urltest_ext`. Ради тестируемости: `urlTestRetryDelay` — `var`, поле `urlTestExt.probe` (по умолчанию `probeDeadCandidate`).
 diff --git a/box.go b/box.go
 index a8c39d03..4b1cbf04 100644
 --- a/box.go
@@ -2208,6 +2176,19 @@ index 1f0b9773..bf41a01a 100644
  		return
  	}
  	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
+diff --git a/tools/build_sbe.sh b/tools/build_sbe.sh
+new file mode 100755
+index 00000000..e4907d1c
+--- /dev/null
++++ b/tools/build_sbe.sh
+@@ -0,0 +1,7 @@
++#!/usr/bin/env bash
++# Полный цикл сборки форка: extract (клон автора + наш патч) -> publish (merge+тег+push) -> docker (build+push).
++set -euo pipefail
++/opt/software/extract_sbe.sh
++/opt/software/publish_sbe.sh
++/opt/software/docker_sbe.sh
++echo "ГОТОВО: образ $(git -C /opt/software/sing-box-extended describe --tags) собран и запушен; обнови image в конфиге роутера."
 diff --git a/tools/docker_sbe.sh b/tools/docker_sbe.sh
 new file mode 100755
 index 00000000..7cc4bc67
@@ -2235,10 +2216,10 @@ index 00000000..7cc4bc67
 +fi
 diff --git a/tools/extract_sbe.sh b/tools/extract_sbe.sh
 new file mode 100755
-index 00000000..3c73415a
+index 00000000..1dca2a66
 --- /dev/null
 +++ b/tools/extract_sbe.sh
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
@@ -2288,6 +2269,7 @@ index 00000000..3c73415a
 +  echo "!! патч не лёг (см. *.rej) — вероятно конфликт на строках швов urltest.go"
 +  exit 1
 +fi
++find . -name '*.orig' -size 0 -delete   # patch -b создаёт пустые .orig для новых файлов — не нужны
 +echo "$NEW" > "$BASE_FILE"
 +
 +# 5. Настраиваем remote для будущих обновлений
@@ -2489,38 +2471,80 @@ index 00000000..f34ae28e
 +git ls-remote origin refs/heads/extended "refs/tags/$TAG" | sed 's/^/   /'
 +echo
 +echo "ГОТОВО. Ветка $CUR, HEAD=$(git rev-parse --short HEAD), тег $TAG"
-diff --git a/tools/update_sbe.sh b/tools/update_sbe.sh
+diff --git a/tools/save_sbe.sh b/tools/save_sbe.sh
 new file mode 100755
-index 00000000..d3759796
+index 00000000..be0add95
 --- /dev/null
-+++ b/tools/update_sbe.sh
-@@ -0,0 +1,26 @@
++++ b/tools/save_sbe.sh
+@@ -0,0 +1,68 @@
 +#!/usr/bin/env bash
++# Сохранить изменения форка в git: патч -> коммит -> тот же тег -> push.
++# Использование: sudo /opt/software/save_sbe.sh ["сообщение коммита"] [--extract]
++#   --extract: после push прогнать extract_sbe.sh и сверить развёрнутое дерево с сохранённым HEAD.
 +set -euo pipefail
++REPO=/opt/software/sing-box-extended
++MSG=""
++DO_EXTRACT=0
++for a in "$@"; do
++  case "$a" in
++    --extract) DO_EXTRACT=1 ;;
++    *) MSG="$a" ;;
++  esac
++done
++cd "$REPO"
 +
-+SBE_DIR="/opt/software/sing-box-extended"
++echo "== проверки"
++REJ=$(find . -name '*.rej' -not -path './vendor-utls/*' | head -3 || true)
++if [ -n "$REJ" ]; then echo "!! остались .rej:"; echo "$REJ"; exit 1; fi
++if command -v gofmt >/dev/null 2>&1; then
++  CH=$(git status --porcelain | awk '{print $2}' | grep '\.go$' || true)
++  if [ -n "$CH" ]; then
++    FM=$(echo "$CH" | xargs -r gofmt -l || true)
++    if [ -n "$FM" ]; then echo "!! gofmt:"; echo "$FM"; exit 1; fi
++  fi
++fi
 +
-+cd "$SBE_DIR"
++if [ -n "$(git status --porcelain)" ]; then
++  echo "== патч + коммит"
++  git add -A
++  /opt/software/make_sbe_patch.sh
++  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
++  git add -A
++  git commit -m "${MSG:-update: $(date '+%Y-%m-%d %H:%M')}"
++else
++  echo "== изменений нет — коммит не нужен"
++fi
 +
-+# 1. Забираем свежие изменения от автора
-+echo "=> Забираем обновления от upstream..."
-+git fetch upstream
++echo "== тег (тот же) и push"
++TAG=$(git describe --tags --abbrev=0)
++case "$TAG" in
++  *-P*EXP) ;;
++  *) echo "!! ближайший тег не наш ($TAG) — сначала extract_sbe.sh + publish_sbe.sh"; exit 1 ;;
++esac
++git tag -f -a "$TAG" -m "${TAG##*-}"
++git push origin extended
++git push --force origin "$TAG"
++echo "   HEAD=$(git rev-parse --short HEAD) тег=$TAG"
++git log --oneline -2
 +
-+# 2. Переключаемся на extended и сливаем
-+echo "=> Сливаем upstream/extended в локальную extended..."
-+git checkout extended
-+git merge upstream/extended --no-edit
-+
-+# 3. Проверяем статус
-+echo "=> Проверяем статус:"
-+git status --short
-+
-+echo ""
-+echo "Внимание! Если есть конфликты (git пишет 'CONFLICT'), исправь их."
-+echo "Если всё ок, выполни:"
-+echo "  git add ."
-+echo "  git commit -m 'update: new upstream'"
-+echo "  git push origin extended"
++if [ "$DO_EXTRACT" = 1 ]; then
++  echo "== снимок сохранённого дерева"
++  BEFORE=$(mktemp -d /tmp/sbe-before.XXXXXX)
++  git archive HEAD | tar -x -C "$BEFORE"
++  echo "== extract_sbe.sh"
++  /opt/software/extract_sbe.sh
++  echo "== сверка: развёрнутое из клона+патча vs сохранённый HEAD"
++  DIFF=$(diff -rq --exclude=.git --exclude='*.orig' --exclude=vendor-utls --exclude=.github --exclude=iechechik-sbe.patch "$BEFORE" "$REPO" 2>&1 || true)
++  rm -rf "$BEFORE"
++  if [ -z "$DIFF" ]; then
++    echo "   ИДЕНТИЧНО (кроме .github/README.md и tools/iechechik-sbe.patch — их восстанавливает publish_sbe.sh)"
++  else
++    echo "$DIFF"
++    echo "!! есть отличия"; exit 1
++  fi
++  echo "== после extract: git describe = $(git describe --tags) (авторский тег — так и должно быть до publish_sbe.sh)"
++fi
++echo "ГОТОВО."
 diff --git a/transport/trusttunnel/protocol.go b/transport/trusttunnel/protocol.go
 index 047c96c8..ddcc604a 100644
 --- a/transport/trusttunnel/protocol.go

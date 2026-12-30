@@ -47,6 +47,7 @@ if ! patch -p1 -b -z .orig < "$PATCH_FILE"; then
   echo "!! патч не лёг (см. *.rej) — вероятно конфликт на строках швов urltest.go"
   exit 1
 fi
+find . -name '*.orig' -size 0 -delete   # patch -b создаёт пустые .orig для новых файлов — не нужны
 echo "$NEW" > "$BASE_FILE"
 
 # 5. Настраиваем remote для будущих обновлений
