@@ -50,6 +50,7 @@ type URLTest struct {
 	group                        *URLTestGroup
 	checkAccess                  sync.Mutex
 	interruptExternalConnections bool
+	penalties                    map[string]uint16
 
 	provider       adapter.ProviderManager
 	providers      map[string]adapter.Provider
@@ -74,6 +75,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		tolerance:                    options.Tolerance,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
 		interruptExternalConnections: options.InterruptExistConnections,
+		penalties:                    options.Penalties,
 
 		provider:       service.FromContext[adapter.ProviderManager](ctx),
 		providers:      make(map[string]adapter.Provider),
@@ -137,6 +139,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		s.group = group
+		group.ext = newURLTestExt(group, s.penalties)
 	case adapter.StartStateStarted:
 		s.group.PostStart()
 		scope.Add(s.group.Close)
@@ -234,9 +237,13 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	}
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
+		s.group.ext.noteDialSuccess(outbound.Tag())
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
+	if s.group.ext.handleDialError(ctx, outbound, N.NetworkName(network), err) {
+		return nil, err
+	}
 	if !E.IsClosedOrCanceled(err) {
 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
 		s.PerformUpdateCheck()
@@ -255,9 +262,13 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	}
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
+		s.group.ext.noteDialSuccess(outbound.Tag())
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
+	if s.group.ext.handleDialError(ctx, outbound, N.NetworkUDP, err) {
+		return nil, err
+	}
 	if !E.IsClosedOrCanceled(err) {
 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
 		s.PerformUpdateCheck()
@@ -346,6 +357,7 @@ type URLTestGroup struct {
 	started                      atomic.Bool
 	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
+	ext                          *urlTestExt
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
@@ -387,7 +399,7 @@ func (g *URLTestGroup) PostStart() {
 	defer g.access.Unlock()
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
-	go g.CheckOutbounds(g.ctx, false)
+	go g.scheduledCheck(g.close)
 }
 
 func (g *URLTestGroup) Touch() {
@@ -426,6 +438,9 @@ func (g *URLTestGroup) Close() error {
 }
 
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+	if g.ext != nil {
+		return g.ext.Select(network)
+	}
 	var minDelay uint16
 	var minOutbound adapter.Outbound
 	var selectedOutbound adapter.Outbound
@@ -488,7 +503,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
 			g.access.Unlock()
 			return
 		}
-		g.CheckOutbounds(g.ctx, false)
+		g.scheduledCheck(closeChan)
 	}
 }
 
@@ -501,6 +516,9 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
 }
 
 func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
+	if g.ext != nil {
+		return g.ext.urlTest(ctx, force)
+	}
 	if g.checking.Swap(true) {
 		return make(map[string]uint16), nil
 	}
@@ -533,6 +551,9 @@ type urlTestBatch struct {
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+	if urlTestExtEnabled {
+		return urlTestOutboundsExt(ctx, outboundManager, history, logger, outbounds, link, interval, force)
+	}
 	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force)
 	history.NotifyUpdated()
 	return result
@@ -631,6 +652,9 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 }
 
 func (g *URLTestGroup) performUpdateCheck() bool {
+	if g.ext != nil {
+		return g.ext.performUpdateCheck()
+	}
 	g.updateAccess.Lock()
 	defer g.updateAccess.Unlock()
 	var (
