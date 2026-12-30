@@ -32,7 +32,7 @@ index bda283a8..de5c7424 100644
 +
 diff --git a/FORK_CHANGES.md b/FORK_CHANGES.md
 new file mode 100644
-index 00000000..b1b94eb1
+index 00000000..8dd9fffe
 --- /dev/null
 +++ b/FORK_CHANGES.md
 @@ -0,0 +1,91 @@
@@ -111,7 +111,7 @@ index 00000000..b1b94eb1
 +     | `URLTestOutbounds`, `urlTestOutbounds`, `urlTestBatch.test` | `urlTestOutboundsExt`, `urlTestOutboundsWithProbe`, `urlTestExtBatch.test/runProbe` | развилка по `urlTestExtEnabled` |
 +     | `PostStart`, `loopCheck` | `scheduledCheck` | замена вызова `CheckOutbounds` |
 +     | `DialContext`, `ListenPacket` | `noteDialSuccess`, `handleDialError` | точечные швы; тело апстрима живое |
-+   - обновление с апстримом — через `extract_sbe.sh`: после клона он сравнивает HEAD автора с `/opt/software/sbe-base.txt` и печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — что перенести в urltest_ext.go; если автор задел строки швов, `patch` упадёт с `.rej`. После успешного развёртывания `tools/publish_sbe.sh` делает merge-коммит (форк + автор), сам обновляет кумулятивный патч, ставит следующий тег `…-P<n>EXP` и пушит; `tools/docker_build_push.sh` собирает и пушит образ с этим тегом.
++   - обновление с апстримом — через `extract_sbe.sh`: после клона он сравнивает HEAD автора с `/opt/software/sbe-base.txt` и печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — что перенести в urltest_ext.go; если автор задел строки швов, `patch` упадёт с `.rej`. После успешного развёртывания `tools/publish_sbe.sh` делает merge-коммит (форк + автор), сам обновляет кумулятивный патч, ставит следующий тег `…-P<n>EXP` и пушит; `tools/docker_sbe.sh` собирает и пушит образ с этим тегом.
 +11. **Тесты URLTest** (`protocol/group/urltest_ext_test.go`, `urltest_ext_probe_test.go`, `urltest_ext_helpers_test.go` — `//go:build with_urltest_ext`; `protocol/group/urltest_ext_stub_test.go` — `//go:build !with_urltest_ext`; `common/urltest/dialerror_unix_test.go` — `//go:build unix`):
 +   - уровень 1 (без сети): гистерезис Select/tolerance, penalties (включая ограничение 65535 и неизвестный тег), выбор без истории (`exists=false`), Notice в performUpdateCheck (первый выбор без лога, обобщение TCP+UDP, смена только TCP, `alive N/M, dead: ...`), неизменность лидера при пустой истории, страйки noteDialFailure (порог 3 / окно 15 c / cooldown 30 c / сброс успехом), классификация ошибок дозвона (отмена вызывающего не считается; timeout/EOF/refused/reset считаются), handleDialError (dead-path → удаление истории + перепроверка `dial failure`; EHOSTUNREACH/refused → только страйк; nil-приёмник → false), IsPathDeadDialError (EHOSTDOWN/ENETDOWN/ENETUNREACH true; EHOSTUNREACH/refused/timeout/EOF/cancel/nil false);
 +   - уровень 2 (стенд: httptest-сервер 204 + фейковый outbound, дозвон до сервера; управляемые задержка / первые N ошибок / блокировка до отмены ctx): запись замера в history сразу, retry только у outbound'ов с историей, перемер выброса (>2× прошлого) и холодного старта (`prev == nil`), force=true не удаляет историю упавшего vs force=false удаляет, свежесть `interval/2`, регрессии отмены запроса (`WithoutCancel`) и отмены `probeCtx` (проверка `probeCtx.Err()`), stale-fill (прошлый замер для не успевшего; упавший не маскируется), ожидание идущей проверки (`currentDelays`);
@@ -126,7 +126,7 @@ index 00000000..b1b94eb1
 +- `update_sbe.sh` — обновление через git (слияние с upstream).
 +- `make_sbe_patch.sh` — создание кумулятивного патча.
 +- `publish_sbe.sh` — после extract/доводки: merge-коммит (форк + автор), обновление кумулятивного патча (`make_sbe_patch.sh`), авто-тег `…-P<n>EXP` (следующий номер по тегам origin), push ветки и тега (`PUSH=0` — без отправки).
-+- `docker_build_push.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>` (`PUSH=0` — только собрать).
++- `docker_sbe.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>` (`PUSH=0` — только собрать).
 diff --git a/box.go b/box.go
 index a8c39d03..4b1cbf04 100644
 --- a/box.go
@@ -2208,11 +2208,11 @@ index 1f0b9773..bf41a01a 100644
  		return
  	}
  	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
-diff --git a/tools/docker_build_push.sh b/tools/docker_build_push.sh
+diff --git a/tools/docker_sbe.sh b/tools/docker_sbe.sh
 new file mode 100755
 index 00000000..7cc4bc67
 --- /dev/null
-+++ b/tools/docker_build_push.sh
++++ b/tools/docker_sbe.sh
 @@ -0,0 +1,19 @@
 +#!/usr/bin/env bash
 +# Сборка и пуш docker-образа форка; тег образа = git describe --tags (как его ставит publish_sbe.sh).
