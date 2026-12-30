@@ -6,21 +6,18 @@ import (
 	"context"
 	"maps"
 	"math/rand/v2"
-	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/batch"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -28,6 +25,8 @@ import (
 // к апстриму и мержился без конфликтов (швы — в urltest.go, см. FORK_CHANGES.md).
 
 const urlTestExtEnabled = true
+
+var urltestExtOnce sync.Once
 
 const (
 	urlTestRetryDelay = 1500 * time.Millisecond
@@ -64,6 +63,10 @@ type urlTestDialFailure struct {
 }
 
 func newURLTestExt(g *URLTestGroup, penalties map[string]uint16) *urlTestExt {
+	urltestExtOnce.Do(func() {
+		g.logger.Info("urltest: extended algorithm (with_urltest_ext)")
+		warnDialStrikesPlatform(g.logger)
+	})
 	if len(penalties) > 0 {
 		known := make(map[string]bool, len(g.outbounds))
 		for _, detour := range g.outbounds {
@@ -112,11 +115,33 @@ func (x *urlTestExt) jitteredCheck(closeChan <-chan struct{}) {
 
 // noteDialSuccess — успешный дозвон сбрасывает счётчик ошибок outbound'а.
 func (x *urlTestExt) noteDialSuccess(tag string) {
+	if x == nil {
+		return
+	}
 	x.dialAccess.Lock()
 	if _, loaded := x.dialFails[tag]; loaded {
 		delete(x.dialFails, tag)
 	}
 	x.dialAccess.Unlock()
+}
+
+// handleDialError — шов обработки ошибки дозвона из URLTest.DialContext/ListenPacket:
+// dead-path ошибка сразу удаляет историю outbound'а и перепроверяет группу, любая
+// другая идёт в счётчик страйков. Возвращает true, если ошибка обработана форком
+// (upstream-ветка удаления истории тогда пропускается); на nil-ext — false.
+func (x *urlTestExt) handleDialError(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) bool {
+	if x == nil {
+		return false
+	}
+	if urltest.IsPathDeadDialError(dialErr) {
+		x.g.history.DeleteURLTestHistory(RealTag(outbound, network))
+		if x.performUpdateCheckWithReason("dial failure") {
+			x.g.history.NotifyUpdated()
+		}
+	} else {
+		x.noteDialFailure(ctx, outbound, network, dialErr)
+	}
+	return true
 }
 
 // noteDialFailure — учёт ошибки дозвона, не являющейся dead-path (timeout,
@@ -171,68 +196,6 @@ func (x *urlTestExt) probeDeadCandidate(outbound adapter.Outbound, historyTag st
 	if x.performUpdateCheckWithReason("dial failure") {
 		g.history.NotifyUpdated()
 	}
-}
-
-func (x *urlTestExt) dialContext(s *URLTest, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	g := x.g
-	g.Touch()
-	var outbound adapter.Outbound
-	switch N.NetworkName(network) {
-	case N.NetworkTCP:
-		outbound = g.selectedOutboundTCP.Load()
-	case N.NetworkUDP:
-		outbound = g.selectedOutboundUDP.Load()
-	default:
-		return nil, E.Extend(N.ErrUnknownNetwork, network)
-	}
-	if outbound == nil {
-		outbound, _ = g.Select(network)
-	}
-	if outbound == nil {
-		return nil, E.New("missing supported outbound")
-	}
-	conn, err := outbound.DialContext(ctx, network, destination)
-	if err == nil {
-		x.noteDialSuccess(outbound.Tag())
-		return g.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
-	}
-	s.logger.ErrorContext(ctx, err)
-	if urltest.IsPathDeadDialError(err) {
-		g.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
-		if x.performUpdateCheckWithReason("dial failure") {
-			g.history.NotifyUpdated()
-		}
-	} else {
-		x.noteDialFailure(ctx, outbound, N.NetworkName(network), err)
-	}
-	return nil, err
-}
-
-func (x *urlTestExt) listenPacket(s *URLTest, ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	g := x.g
-	g.Touch()
-	outbound := g.selectedOutboundUDP.Load()
-	if outbound == nil {
-		outbound, _ = g.Select(N.NetworkUDP)
-	}
-	if outbound == nil {
-		return nil, E.New("missing supported outbound")
-	}
-	conn, err := outbound.ListenPacket(ctx, destination)
-	if err == nil {
-		x.noteDialSuccess(outbound.Tag())
-		return g.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
-	}
-	s.logger.ErrorContext(ctx, err)
-	if urltest.IsPathDeadDialError(err) {
-		g.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
-		if x.performUpdateCheckWithReason("dial failure") {
-			g.history.NotifyUpdated()
-		}
-	} else {
-		x.noteDialFailure(ctx, outbound, N.NetworkUDP, err)
-	}
-	return nil, err
 }
 
 func (x *urlTestExt) Select(network string) (adapter.Outbound, bool) {

@@ -10,7 +10,7 @@ set -euo pipefail
 DIR=${DIR:-/opt/software/sing-box-extended}
 FORK_SSH=${FORK_SSH:-git@github.com:iechechik/sing-box-extended.git}
 UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/shtorm-7/sing-box-extended}
-TAG_SUFFIX=${TAG_SUFFIX:-P1EXP}
+TAG_SUFFIX=${TAG_SUFFIX:-}  # пусто = авто: следующий P<n>EXP по тегам origin
 PUSH=${PUSH:-1}
 
 cd "$DIR"
@@ -52,7 +52,17 @@ A=$(git rev-parse upstream/extended)
 F=$(git rev-parse origin/extended)
 ATAG=$(git describe --tags --exact-match "$A" 2>/dev/null || true)
 [ -n "$ATAG" ] || die "на коммите автора ($A) нет тега версии — не из чего строить имя тега"
-TAG="${ATAG/-extended-/-ext-}-${TAG_SUFFIX}"
+PREFIX="${ATAG/-extended-/-ext-}"
+if [ -z "$TAG_SUFFIX" ]; then
+  LAST=$(git ls-remote --tags origin "refs/tags/${PREFIX}-P*EXP" 2>/dev/null | awk '{print $2}' | while read -r ref; do if [[ $ref =~ -P([0-9]+)EXP(\^\{\})?$ ]]; then echo "${BASH_REMATCH[1]}"; fi; done | sort -n | tail -1)
+  if [ -n "$LAST" ]; then
+    TAG_SUFFIX="P$((LAST+1))EXP"
+  else
+    TAG_SUFFIX="P1EXP"
+  fi
+  echo "   TAG_SUFFIX авто: $TAG_SUFFIX (последний у origin: P${LAST:-нет}EXP)"
+fi
+TAG="${PREFIX}-${TAG_SUFFIX}"
 echo "   автор:   ${A:0:8}  $ATAG"
 echo "   форк:    ${F:0:8}"
 echo "   наш тег: $TAG"
@@ -71,6 +81,15 @@ if [ -n "$D_AUTH" ] && [ "$D_HEAD" != "$D_AUTH" ]; then
   git checkout "$A" -- clients/desktop; echo "   выровнен по автору"
 else
   echo "   совпадает с автором"
+fi
+
+say "4b. кумулятивный патч"
+if [ -x /opt/software/make_sbe_patch.sh ]; then
+  /opt/software/make_sbe_patch.sh
+  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
+  echo "   tools/iechechik-sbe.patch обновлён из /opt/software/iechechik-sbe.patch"
+else
+  echo "   !! /opt/software/make_sbe_patch.sh не найден — кумулятивный патч не обновлён"
 fi
 
 say "5. коммит"

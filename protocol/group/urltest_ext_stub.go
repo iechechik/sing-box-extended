@@ -4,24 +4,31 @@ package group
 
 import (
 	"context"
-	"net"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
-	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 )
 
 // Сборка без тега with_urltest_ext: ext не создаётся, работает upstream-алгоритм.
-// Заглушки нужны только для компиляции швов в urltest.go.
+// Заглушки нужны только для компиляции швов в urltest.go; методы вызываются на
+// nil-приёмнике (s.group.ext == nil), поэтому они ничего не делают.
 
 const urlTestExtEnabled = false
+
+var urltestExtOnce sync.Once
 
 type urlTestExt struct{}
 
 func newURLTestExt(g *URLTestGroup, penalties map[string]uint16) *urlTestExt {
+	urltestExtOnce.Do(func() {
+		g.logger.Info("urltest: upstream algorithm (built without with_urltest_ext)")
+	})
+	if len(penalties) > 0 {
+		g.logger.Warn("penalties ignored: built without with_urltest_ext")
+	}
 	return nil
 }
 
@@ -47,10 +54,8 @@ func (x *urlTestExt) performUpdateCheck() bool {
 	return false
 }
 
-func (x *urlTestExt) dialContext(s *URLTest, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return nil, E.New("urltest ext is not built")
-}
+func (x *urlTestExt) noteDialSuccess(tag string) {}
 
-func (x *urlTestExt) listenPacket(s *URLTest, ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return nil, E.New("urltest ext is not built")
+func (x *urlTestExt) handleDialError(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) bool {
+	return false
 }

@@ -219,9 +219,6 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 }
 
 func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if ext := s.group.ext; ext != nil {
-		return ext.dialContext(s, ctx, network, destination)
-	}
 	s.group.Touch()
 	var outbound adapter.Outbound
 	switch N.NetworkName(network) {
@@ -240,9 +237,13 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	}
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
+		s.group.ext.noteDialSuccess(outbound.Tag())
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
+	if s.group.ext.handleDialError(ctx, outbound, N.NetworkName(network), err) {
+		return nil, err
+	}
 	if !E.IsClosedOrCanceled(err) {
 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
 		s.PerformUpdateCheck()
@@ -251,9 +252,6 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 }
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if ext := s.group.ext; ext != nil {
-		return ext.listenPacket(s, ctx, destination)
-	}
 	s.group.Touch()
 	outbound := s.group.selectedOutboundUDP.Load()
 	if outbound == nil {
@@ -264,9 +262,13 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	}
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
+		s.group.ext.noteDialSuccess(outbound.Tag())
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
+	if s.group.ext.handleDialError(ctx, outbound, N.NetworkUDP, err) {
+		return nil, err
+	}
 	if !E.IsClosedOrCanceled(err) {
 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
 		s.PerformUpdateCheck()

@@ -60,12 +60,20 @@
    - убран вызов `PerformUpdateCheck()` после одиночной пробы — успешный замер по-прежнему пишется в историю (`StoreURLTestHistory`), но лидер не пересчитывается: «Test all»/клик по узлу в дашборде больше не перекидывают группы на шумных цифрах;
    - плановые проверки, dial-failure-логика и групповой тест `/group/<g>/delay` (меряет все листья разом и пересчитывает честно) не изменены; неиспользуемая функция `groupContains` удалена.
 
-10. **Рефакторинг URLTest под лёгкий мерж с апстримом** (`protocol/group/urltest.go` — только швы +24/−2 строки; новый `protocol/group/urltest_ext.go` под `//go:build with_urltest_ext`; `protocol/group/urltest_ext_stub.go` под `//go:build !with_urltest_ext`; тег `with_urltest_ext` добавлен в `release/DEFAULT_BUILD_TAGS_DOCKER`):
-   - вся форк-логика (jitter, Select с penalties/tolerance, batch с retry/stale-fill/спайк-перемером, dialFails/проба/страйки, performUpdateCheck с reason и notice-логом, currentDelays, describe*) перенесена в urltest_ext.go без изменения алгоритма (перенос дословный);
-   - в urltest.go остались только швы: поля `penalties` (URLTest) и `ext *urlTestExt` (URLTestGroup), строка в `NewURLTest`, attach `group.ext = newURLTestExt(...)` в `Start`, ранние делегирования в `Select`/`urlTest`/`performUpdateCheck`/`DialContext`/`ListenPacket`, `scheduledCheck` вместо прямого `CheckOutbounds` в `PostStart`/`loopCheck`, развилка в `URLTestOutbounds` по `urlTestExtEnabled`; сигнатура `NewURLTestGroup` снова как у автора;
-   - без тега `with_urltest_ext` собирается чистый upstream-алгоритм (файл-стаб);
-   - обновление с апстримом: `git fetch upstream && git merge upstream/extended`; конфликты возможны только на строках швов. После мержа посмотреть, что автор поменял в перекрытом коде: `git diff <старая-база> <новая-база> -- protocol/group/urltest.go common/urltest/urltest.go` — и осознанно перенести нужное в urltest_ext.go (просто так правки автора внутри перекрытых функций не применяются).
-
+10. **Рефакторинг URLTest под лёгкий мерж с апстримом** (`protocol/group/urltest.go` — только швы; новые `protocol/group/urltest_ext.go` (`//go:build with_urltest_ext`), `protocol/group/urltest_ext_stub.go` (`//go:build !with_urltest_ext`), `protocol/group/urltest_ext_platform_{unix,other}.go`; тег `with_urltest_ext` в `release/DEFAULT_BUILD_TAGS_DOCKER`):
+   - вся форк-логика (jitter, Select с penalties/tolerance, batch с retry/stale-fill/спайк-перемером, dialFails/проба/страйки, performUpdateCheck с reason и notice-логом, currentDelays, describe*) перенесена в urltest_ext.go без изменения алгоритма;
+   - в urltest.go остались швы: поля `penalties` и `ext *urlTestExt`, строка в `NewURLTest`, attach `group.ext = newURLTestExt(...)` в `Start`, ранние делегирования в `Select`/`urlTest`/`performUpdateCheck`, `scheduledCheck` в `PostStart`/`loopCheck`, развилка в `URLTestOutbounds` по `urlTestExtEnabled`; в `DialContext`/`ListenPacket` — только вставленные строки (`noteDialSuccess` на успехе и `handleDialError` перед upstream-проверкой), тела апстрима живы; `NewURLTestGroup` — как у автора;
+   - без тега `with_urltest_ext` собирается чистый upstream-алгоритм (стаб); в журнале при старте одна строка: `urltest: extended algorithm (with_urltest_ext)` или `urltest: upstream algorithm (built without with_urltest_ext)`; в стабе при заданных penalties — Warn `penalties ignored: built without with_urltest_ext`; на `!unix` — Warn `dial-failure strikes are disabled on this platform` (Windows-коды ошибок не реализованы; там `dialerror_other.go` считает dead-path любую ошибку);
+   - карта перекрытых функций (апстрим изменил левое → решить, нужно ли то же в правом):
+     | апстрим (urltest.go) | форк (urltest_ext.go) | как перекрыто |
+     |---|---|---|
+     | `URLTestGroup.Select` | `urlTestExt.Select` | ранний выход `if g.ext != nil` |
+     | `URLTestGroup.urlTest` | `urlTestExt.urlTest` | ранний выход |
+     | `URLTestGroup.performUpdateCheck` | `urlTestExt.performUpdateCheck*` | ранний выход |
+     | `URLTestOutbounds`, `urlTestOutbounds`, `urlTestBatch.test` | `urlTestOutboundsExt`, `urlTestOutboundsWithProbe`, `urlTestExtBatch.test/runProbe` | развилка по `urlTestExtEnabled` |
+     | `PostStart`, `loopCheck` | `scheduledCheck` | замена вызова `CheckOutbounds` |
+     | `DialContext`, `ListenPacket` | `noteDialSuccess`, `handleDialError` | точечные швы; тело апстрима живое |
+   - обновление с апстримом — через `extract_sbe.sh`: после клона он сравнивает HEAD автора с `/opt/software/sbe-base.txt` и печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — что перенести в urltest_ext.go; если автор задел строки швов, `patch` упадёт с `.rej`. После успешного развёртывания `tools/publish_sbe.sh` делает merge-коммит (форк + автор), сам обновляет кумулятивный патч, ставит следующий тег `…-P<n>EXP` и пушит; `tools/docker_build_push.sh` собирает и пушит образ с этим тегом.
 
 ## Инструменты
 
@@ -73,3 +81,5 @@
 - `extract_sbe.sh` — полная переустановка с нуля (клонирование автора, применение патча, создание `.orig`).
 - `update_sbe.sh` — обновление через git (слияние с upstream).
 - `make_sbe_patch.sh` — создание кумулятивного патча.
+- `publish_sbe.sh` — после extract/доводки: merge-коммит (форк + автор), обновление кумулятивного патча (`make_sbe_patch.sh`), авто-тег `…-P<n>EXP` (следующий номер по тегам origin), push ветки и тега (`PUSH=0` — без отправки).
+- `docker_build_push.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>` (`PUSH=0` — только собрать).
