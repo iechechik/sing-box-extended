@@ -2337,10 +2337,10 @@ index 00000000..a325a6bd
 +echo "Готово: $OUT ($(wc -l < "$OUT") строк)"
 diff --git a/tools/publish_sbe.sh b/tools/publish_sbe.sh
 new file mode 100755
-index 00000000..2ce49829
+index 00000000..f34ae28e
 --- /dev/null
 +++ b/tools/publish_sbe.sh
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,148 @@
 +#!/usr/bin/env bash
 +# Причёсывает и публикует форк после extract_sbe.sh + ручного доведения патча.
 +# Делает: remotes (origin=ssh форка, upstream=автор), возвращает мета-файлы из форка
@@ -2427,6 +2427,12 @@ index 00000000..2ce49829
 +fi
 +
 +say "4b. кумулятивный патч"
++# Сначала индексируем всё дерево: git diff не видит новые (untracked) файлы,
++# поэтому без add -A патч терял urltest_ext*.go, тесты, FORK_CHANGES.md и tools/.
++git add -A
++if git cat-file -e "$F:vendor-utls/conn.go" 2>/dev/null && [ -f vendor-utls/conn.go ]; then
++  git add -f vendor-utls/conn.go
++fi
 +if [ -x /opt/software/make_sbe_patch.sh ]; then
 +  /opt/software/make_sbe_patch.sh
 +  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch

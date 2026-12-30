@@ -84,6 +84,12 @@ else
 fi
 
 say "4b. кумулятивный патч"
+# Сначала индексируем всё дерево: git diff не видит новые (untracked) файлы,
+# поэтому без add -A патч терял urltest_ext*.go, тесты, FORK_CHANGES.md и tools/.
+git add -A
+if git cat-file -e "$F:vendor-utls/conn.go" 2>/dev/null && [ -f vendor-utls/conn.go ]; then
+  git add -f vendor-utls/conn.go
+fi
 if [ -x /opt/software/make_sbe_patch.sh ]; then
   /opt/software/make_sbe_patch.sh
   cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
