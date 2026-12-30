@@ -32,10 +32,10 @@ index bda283a8..de5c7424 100644
 +
 diff --git a/FORK_CHANGES.md b/FORK_CHANGES.md
 new file mode 100644
-index 00000000..c9a41aad
+index 00000000..b92354cd
 --- /dev/null
 +++ b/FORK_CHANGES.md
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,85 @@
 +# Личный форк sing-box-extended
 +
 +Этот репозиторий является форком [shtorm-7/sing-box-extended](https://github.com/shtorm-7/sing-box-extended) и содержит локальные модификации для личного использования.
@@ -98,12 +98,20 @@ index 00000000..c9a41aad
 +   - убран вызов `PerformUpdateCheck()` после одиночной пробы — успешный замер по-прежнему пишется в историю (`StoreURLTestHistory`), но лидер не пересчитывается: «Test all»/клик по узлу в дашборде больше не перекидывают группы на шумных цифрах;
 +   - плановые проверки, dial-failure-логика и групповой тест `/group/<g>/delay` (меряет все листья разом и пересчитывает честно) не изменены; неиспользуемая функция `groupContains` удалена.
 +
-+10. **Рефакторинг URLTest под лёгкий мерж с апстримом** (`protocol/group/urltest.go` — только швы +24/−2 строки; новый `protocol/group/urltest_ext.go` под `//go:build with_urltest_ext`; `protocol/group/urltest_ext_stub.go` под `//go:build !with_urltest_ext`; тег `with_urltest_ext` добавлен в `release/DEFAULT_BUILD_TAGS_DOCKER`):
-+   - вся форк-логика (jitter, Select с penalties/tolerance, batch с retry/stale-fill/спайк-перемером, dialFails/проба/страйки, performUpdateCheck с reason и notice-логом, currentDelays, describe*) перенесена в urltest_ext.go без изменения алгоритма (перенос дословный);
-+   - в urltest.go остались только швы: поля `penalties` (URLTest) и `ext *urlTestExt` (URLTestGroup), строка в `NewURLTest`, attach `group.ext = newURLTestExt(...)` в `Start`, ранние делегирования в `Select`/`urlTest`/`performUpdateCheck`/`DialContext`/`ListenPacket`, `scheduledCheck` вместо прямого `CheckOutbounds` в `PostStart`/`loopCheck`, развилка в `URLTestOutbounds` по `urlTestExtEnabled`; сигнатура `NewURLTestGroup` снова как у автора;
-+   - без тега `with_urltest_ext` собирается чистый upstream-алгоритм (файл-стаб);
-+   - обновление с апстримом: `git fetch upstream && git merge upstream/extended`; конфликты возможны только на строках швов. После мержа посмотреть, что автор поменял в перекрытом коде: `git diff <старая-база> <новая-база> -- protocol/group/urltest.go common/urltest/urltest.go` — и осознанно перенести нужное в urltest_ext.go (просто так правки автора внутри перекрытых функций не применяются).
-+
++10. **Рефакторинг URLTest под лёгкий мерж с апстримом** (`protocol/group/urltest.go` — только швы; новые `protocol/group/urltest_ext.go` (`//go:build with_urltest_ext`), `protocol/group/urltest_ext_stub.go` (`//go:build !with_urltest_ext`), `protocol/group/urltest_ext_platform_{unix,other}.go`; тег `with_urltest_ext` в `release/DEFAULT_BUILD_TAGS_DOCKER`):
++   - вся форк-логика (jitter, Select с penalties/tolerance, batch с retry/stale-fill/спайк-перемером, dialFails/проба/страйки, performUpdateCheck с reason и notice-логом, currentDelays, describe*) перенесена в urltest_ext.go без изменения алгоритма;
++   - в urltest.go остались швы: поля `penalties` и `ext *urlTestExt`, строка в `NewURLTest`, attach `group.ext = newURLTestExt(...)` в `Start`, ранние делегирования в `Select`/`urlTest`/`performUpdateCheck`, `scheduledCheck` в `PostStart`/`loopCheck`, развилка в `URLTestOutbounds` по `urlTestExtEnabled`; в `DialContext`/`ListenPacket` — только вставленные строки (`noteDialSuccess` на успехе и `handleDialError` перед upstream-проверкой), тела апстрима живы; `NewURLTestGroup` — как у автора;
++   - без тега `with_urltest_ext` собирается чистый upstream-алгоритм (стаб); в журнале при старте одна строка: `urltest: extended algorithm (with_urltest_ext)` или `urltest: upstream algorithm (built without with_urltest_ext)`; в стабе при заданных penalties — Warn `penalties ignored: built without with_urltest_ext`; на `!unix` — Warn `dial-failure strikes are disabled on this platform` (Windows-коды ошибок не реализованы; там `dialerror_other.go` считает dead-path любую ошибку);
++   - карта перекрытых функций (апстрим изменил левое → решить, нужно ли то же в правом):
++     | апстрим (urltest.go) | форк (urltest_ext.go) | как перекрыто |
++     |---|---|---|
++     | `URLTestGroup.Select` | `urlTestExt.Select` | ранний выход `if g.ext != nil` |
++     | `URLTestGroup.urlTest` | `urlTestExt.urlTest` | ранний выход |
++     | `URLTestGroup.performUpdateCheck` | `urlTestExt.performUpdateCheck*` | ранний выход |
++     | `URLTestOutbounds`, `urlTestOutbounds`, `urlTestBatch.test` | `urlTestOutboundsExt`, `urlTestOutboundsWithProbe`, `urlTestExtBatch.test/runProbe` | развилка по `urlTestExtEnabled` |
++     | `PostStart`, `loopCheck` | `scheduledCheck` | замена вызова `CheckOutbounds` |
++     | `DialContext`, `ListenPacket` | `noteDialSuccess`, `handleDialError` | точечные швы; тело апстрима живое |
++   - обновление с апстримом — через `extract_sbe.sh`: после клона он сравнивает HEAD автора с `/opt/software/sbe-base.txt` и печатает `git log`/`git diff` по перекрытым файлам (`protocol/group/urltest.go`, `common/urltest/`, `option/group.go`) — что перенести в urltest_ext.go; если автор задел строки швов, `patch` упадёт с `.rej`. После успешного развёртывания `tools/publish_sbe.sh` делает merge-коммит (форк + автор), сам обновляет кумулятивный патч, ставит следующий тег `…-P<n>EXP` и пушит; `tools/docker_build_push.sh` собирает и пушит образ с этим тегом.
 +
 +## Инструменты
 +
@@ -111,6 +119,8 @@ index 00000000..c9a41aad
 +- `extract_sbe.sh` — полная переустановка с нуля (клонирование автора, применение патча, создание `.orig`).
 +- `update_sbe.sh` — обновление через git (слияние с upstream).
 +- `make_sbe_patch.sh` — создание кумулятивного патча.
++- `publish_sbe.sh` — после extract/доводки: merge-коммит (форк + автор), обновление кумулятивного патча (`make_sbe_patch.sh`), авто-тег `…-P<n>EXP` (следующий номер по тегам origin), push ветки и тега (`PUSH=0` — без отправки).
++- `docker_build_push.sh` — `docker build` + `docker push` образа `docker.io/iechechik/sing-box-extended:<git describe --tags>` (`PUSH=0` — только собрать).
 diff --git a/box.go b/box.go
 index a8c39d03..4b1cbf04 100644
 --- a/box.go
@@ -305,19 +315,19 @@ index cdcfaec3..b1106ed6 100644
  github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1mIlRU8Am5FuJP05cCM98=
  github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
 diff --git a/option/group.go b/option/group.go
-index 7f8446da..cb1299fc 100644
+index 7f8446da..d2c3ac92 100644
 --- a/option/group.go
 +++ b/option/group.go
 @@ -15,6 +15,7 @@ type URLTestOutboundOptions struct {
  	Tolerance                 uint16             `json:"tolerance,omitempty"`
  	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
  	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
-+        Penalties                 map[string]uint16  `json:"penalties,omitempty"`
++	Penalties                 map[string]uint16  `json:"penalties,omitempty"`
  }
  
  type FallbackOutboundOptions struct {
 diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
-index d79cf424..cadc0c61 100644
+index d79cf424..cd11c441 100644
 --- a/protocol/group/urltest.go
 +++ b/protocol/group/urltest.go
 @@ -50,6 +50,7 @@ type URLTest struct {
@@ -344,27 +354,35 @@ index d79cf424..cadc0c61 100644
  	case adapter.StartStateStarted:
  		s.group.PostStart()
  		scope.Add(s.group.Close)
-@@ -216,6 +219,9 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
- }
- 
- func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-+	if ext := s.group.ext; ext != nil {
-+		return ext.dialContext(s, ctx, network, destination)
+@@ -234,9 +237,13 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
+ 	}
+ 	conn, err := outbound.DialContext(ctx, network, destination)
+ 	if err == nil {
++		s.group.ext.noteDialSuccess(outbound.Tag())
+ 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
+ 	}
+ 	s.logger.ErrorContext(ctx, err)
++	if s.group.ext.handleDialError(ctx, outbound, N.NetworkName(network), err) {
++		return nil, err
 +	}
- 	s.group.Touch()
- 	var outbound adapter.Outbound
- 	switch N.NetworkName(network) {
-@@ -245,6 +251,9 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
- }
- 
- func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-+	if ext := s.group.ext; ext != nil {
-+		return ext.listenPacket(s, ctx, destination)
+ 	if !E.IsClosedOrCanceled(err) {
+ 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
+ 		s.PerformUpdateCheck()
+@@ -255,9 +262,13 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
+ 	}
+ 	conn, err := outbound.ListenPacket(ctx, destination)
+ 	if err == nil {
++		s.group.ext.noteDialSuccess(outbound.Tag())
+ 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
+ 	}
+ 	s.logger.ErrorContext(ctx, err)
++	if s.group.ext.handleDialError(ctx, outbound, N.NetworkUDP, err) {
++		return nil, err
 +	}
- 	s.group.Touch()
- 	outbound := s.group.selectedOutboundUDP.Load()
- 	if outbound == nil {
-@@ -346,6 +355,7 @@ type URLTestGroup struct {
+ 	if !E.IsClosedOrCanceled(err) {
+ 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
+ 		s.PerformUpdateCheck()
+@@ -346,6 +357,7 @@ type URLTestGroup struct {
  	started                      atomic.Bool
  	closed                       atomic.Bool
  	lastActive                   common.TypedValue[time.Time]
@@ -372,7 +390,7 @@ index d79cf424..cadc0c61 100644
  }
  
  func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
-@@ -387,7 +397,7 @@ func (g *URLTestGroup) PostStart() {
+@@ -387,7 +399,7 @@ func (g *URLTestGroup) PostStart() {
  	defer g.access.Unlock()
  	g.started.Store(true)
  	g.lastActive.Store(time.Now())
@@ -381,7 +399,7 @@ index d79cf424..cadc0c61 100644
  }
  
  func (g *URLTestGroup) Touch() {
-@@ -426,6 +436,9 @@ func (g *URLTestGroup) Close() error {
+@@ -426,6 +438,9 @@ func (g *URLTestGroup) Close() error {
  }
  
  func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
@@ -391,7 +409,7 @@ index d79cf424..cadc0c61 100644
  	var minDelay uint16
  	var minOutbound adapter.Outbound
  	var selectedOutbound adapter.Outbound
-@@ -488,7 +501,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
+@@ -488,7 +503,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
  			g.access.Unlock()
  			return
  		}
@@ -400,7 +418,7 @@ index d79cf424..cadc0c61 100644
  	}
  }
  
-@@ -501,6 +514,9 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
+@@ -501,6 +516,9 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
  }
  
  func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
@@ -410,7 +428,7 @@ index d79cf424..cadc0c61 100644
  	if g.checking.Swap(true) {
  		return make(map[string]uint16), nil
  	}
-@@ -533,6 +549,9 @@ type urlTestBatch struct {
+@@ -533,6 +551,9 @@ type urlTestBatch struct {
  }
  
  func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
@@ -420,7 +438,7 @@ index d79cf424..cadc0c61 100644
  	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force)
  	history.NotifyUpdated()
  	return result
-@@ -631,6 +650,9 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
+@@ -631,6 +652,9 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
  }
  
  func (g *URLTestGroup) performUpdateCheck() bool {
@@ -432,10 +450,10 @@ index d79cf424..cadc0c61 100644
  	var (
 diff --git a/protocol/group/urltest_ext.go b/protocol/group/urltest_ext.go
 new file mode 100644
-index 00000000..418c4bb3
+index 00000000..24503bb3
 --- /dev/null
 +++ b/protocol/group/urltest_ext.go
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,630 @@
 +//go:build with_urltest_ext
 +
 +package group
@@ -444,21 +462,18 @@ index 00000000..418c4bb3
 +	"context"
 +	"maps"
 +	"math/rand/v2"
-+	"net"
 +	"strconv"
 +	"strings"
 +	"sync"
 +	"time"
 +
 +	"github.com/sagernet/sing-box/adapter"
-+	"github.com/sagernet/sing-box/common/interrupt"
 +	"github.com/sagernet/sing-box/common/urltest"
 +	C "github.com/sagernet/sing-box/constant"
 +	"github.com/sagernet/sing-box/log"
 +	"github.com/sagernet/sing/common"
 +	"github.com/sagernet/sing/common/batch"
 +	E "github.com/sagernet/sing/common/exceptions"
-+	M "github.com/sagernet/sing/common/metadata"
 +	N "github.com/sagernet/sing/common/network"
 +)
 +
@@ -466,6 +481,8 @@ index 00000000..418c4bb3
 +// к апстриму и мержился без конфликтов (швы — в urltest.go, см. FORK_CHANGES.md).
 +
 +const urlTestExtEnabled = true
++
++var urltestExtOnce sync.Once
 +
 +const (
 +	urlTestRetryDelay = 1500 * time.Millisecond
@@ -502,6 +519,10 @@ index 00000000..418c4bb3
 +}
 +
 +func newURLTestExt(g *URLTestGroup, penalties map[string]uint16) *urlTestExt {
++	urltestExtOnce.Do(func() {
++		g.logger.Info("urltest: extended algorithm (with_urltest_ext)")
++		warnDialStrikesPlatform(g.logger)
++	})
 +	if len(penalties) > 0 {
 +		known := make(map[string]bool, len(g.outbounds))
 +		for _, detour := range g.outbounds {
@@ -550,11 +571,33 @@ index 00000000..418c4bb3
 +
 +// noteDialSuccess — успешный дозвон сбрасывает счётчик ошибок outbound'а.
 +func (x *urlTestExt) noteDialSuccess(tag string) {
++	if x == nil {
++		return
++	}
 +	x.dialAccess.Lock()
 +	if _, loaded := x.dialFails[tag]; loaded {
 +		delete(x.dialFails, tag)
 +	}
 +	x.dialAccess.Unlock()
++}
++
++// handleDialError — шов обработки ошибки дозвона из URLTest.DialContext/ListenPacket:
++// dead-path ошибка сразу удаляет историю outbound'а и перепроверяет группу, любая
++// другая идёт в счётчик страйков. Возвращает true, если ошибка обработана форком
++// (upstream-ветка удаления истории тогда пропускается); на nil-ext — false.
++func (x *urlTestExt) handleDialError(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) bool {
++	if x == nil {
++		return false
++	}
++	if urltest.IsPathDeadDialError(dialErr) {
++		x.g.history.DeleteURLTestHistory(RealTag(outbound, network))
++		if x.performUpdateCheckWithReason("dial failure") {
++			x.g.history.NotifyUpdated()
++		}
++	} else {
++		x.noteDialFailure(ctx, outbound, network, dialErr)
++	}
++	return true
 +}
 +
 +// noteDialFailure — учёт ошибки дозвона, не являющейся dead-path (timeout,
@@ -609,68 +652,6 @@ index 00000000..418c4bb3
 +	if x.performUpdateCheckWithReason("dial failure") {
 +		g.history.NotifyUpdated()
 +	}
-+}
-+
-+func (x *urlTestExt) dialContext(s *URLTest, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-+	g := x.g
-+	g.Touch()
-+	var outbound adapter.Outbound
-+	switch N.NetworkName(network) {
-+	case N.NetworkTCP:
-+		outbound = g.selectedOutboundTCP.Load()
-+	case N.NetworkUDP:
-+		outbound = g.selectedOutboundUDP.Load()
-+	default:
-+		return nil, E.Extend(N.ErrUnknownNetwork, network)
-+	}
-+	if outbound == nil {
-+		outbound, _ = g.Select(network)
-+	}
-+	if outbound == nil {
-+		return nil, E.New("missing supported outbound")
-+	}
-+	conn, err := outbound.DialContext(ctx, network, destination)
-+	if err == nil {
-+		x.noteDialSuccess(outbound.Tag())
-+		return g.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
-+	}
-+	s.logger.ErrorContext(ctx, err)
-+	if urltest.IsPathDeadDialError(err) {
-+		g.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
-+		if x.performUpdateCheckWithReason("dial failure") {
-+			g.history.NotifyUpdated()
-+		}
-+	} else {
-+		x.noteDialFailure(ctx, outbound, N.NetworkName(network), err)
-+	}
-+	return nil, err
-+}
-+
-+func (x *urlTestExt) listenPacket(s *URLTest, ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-+	g := x.g
-+	g.Touch()
-+	outbound := g.selectedOutboundUDP.Load()
-+	if outbound == nil {
-+		outbound, _ = g.Select(N.NetworkUDP)
-+	}
-+	if outbound == nil {
-+		return nil, E.New("missing supported outbound")
-+	}
-+	conn, err := outbound.ListenPacket(ctx, destination)
-+	if err == nil {
-+		x.noteDialSuccess(outbound.Tag())
-+		return g.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsProviderConnectionFromContext(ctx)), nil
-+	}
-+	s.logger.ErrorContext(ctx, err)
-+	if urltest.IsPathDeadDialError(err) {
-+		g.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
-+		if x.performUpdateCheckWithReason("dial failure") {
-+			g.history.NotifyUpdated()
-+		}
-+	} else {
-+		x.noteDialFailure(ctx, outbound, N.NetworkUDP, err)
-+	}
-+	return nil, err
 +}
 +
 +func (x *urlTestExt) Select(network string) (adapter.Outbound, bool) {
@@ -1103,36 +1084,71 @@ index 00000000..418c4bb3
 +	}
 +	return delay
 +}
+diff --git a/protocol/group/urltest_ext_platform_other.go b/protocol/group/urltest_ext_platform_other.go
+new file mode 100644
+index 00000000..5f3bba77
+--- /dev/null
++++ b/protocol/group/urltest_ext_platform_other.go
+@@ -0,0 +1,9 @@
++//go:build with_urltest_ext && !unix
++
++package group
++
++import "github.com/sagernet/sing-box/log"
++
++func warnDialStrikesPlatform(logger log.Logger) {
++	logger.Warn("urltest: dial-failure strikes are disabled on this platform")
++}
+diff --git a/protocol/group/urltest_ext_platform_unix.go b/protocol/group/urltest_ext_platform_unix.go
+new file mode 100644
+index 00000000..b945e94d
+--- /dev/null
++++ b/protocol/group/urltest_ext_platform_unix.go
+@@ -0,0 +1,7 @@
++//go:build with_urltest_ext && unix
++
++package group
++
++import "github.com/sagernet/sing-box/log"
++
++func warnDialStrikesPlatform(log.Logger) {}
 diff --git a/protocol/group/urltest_ext_stub.go b/protocol/group/urltest_ext_stub.go
 new file mode 100644
-index 00000000..6bd91c35
+index 00000000..3831e9d3
 --- /dev/null
 +++ b/protocol/group/urltest_ext_stub.go
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,61 @@
 +//go:build !with_urltest_ext
 +
 +package group
 +
 +import (
 +	"context"
-+	"net"
++	"sync"
 +	"time"
 +
 +	"github.com/sagernet/sing-box/adapter"
 +	"github.com/sagernet/sing-box/common/urltest"
 +	"github.com/sagernet/sing-box/log"
-+	E "github.com/sagernet/sing/common/exceptions"
-+	M "github.com/sagernet/sing/common/metadata"
 +)
 +
 +// Сборка без тега with_urltest_ext: ext не создаётся, работает upstream-алгоритм.
-+// Заглушки нужны только для компиляции швов в urltest.go.
++// Заглушки нужны только для компиляции швов в urltest.go; методы вызываются на
++// nil-приёмнике (s.group.ext == nil), поэтому они ничего не делают.
 +
 +const urlTestExtEnabled = false
++
++var urltestExtOnce sync.Once
 +
 +type urlTestExt struct{}
 +
 +func newURLTestExt(g *URLTestGroup, penalties map[string]uint16) *urlTestExt {
++	urltestExtOnce.Do(func() {
++		g.logger.Info("urltest: upstream algorithm (built without with_urltest_ext)")
++	})
++	if len(penalties) > 0 {
++		g.logger.Warn("penalties ignored: built without with_urltest_ext")
++	}
 +	return nil
 +}
 +
@@ -1158,12 +1174,10 @@ index 00000000..6bd91c35
 +	return false
 +}
 +
-+func (x *urlTestExt) dialContext(s *URLTest, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-+	return nil, E.New("urltest ext is not built")
-+}
++func (x *urlTestExt) noteDialSuccess(tag string) {}
 +
-+func (x *urlTestExt) listenPacket(s *URLTest, ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-+	return nil, E.New("urltest ext is not built")
++func (x *urlTestExt) handleDialError(ctx context.Context, outbound adapter.Outbound, network string, dialErr error) bool {
++	return false
 +}
 diff --git a/release/DEFAULT_BUILD_TAGS_DOCKER b/release/DEFAULT_BUILD_TAGS_DOCKER
 index c08c2388..3cba21b1 100644
@@ -1185,17 +1199,44 @@ index 1f0b9773..bf41a01a 100644
  		return
  	}
  	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
+diff --git a/tools/docker_build_push.sh b/tools/docker_build_push.sh
+new file mode 100755
+index 00000000..7cc4bc67
+--- /dev/null
++++ b/tools/docker_build_push.sh
+@@ -0,0 +1,19 @@
++#!/usr/bin/env bash
++# Сборка и пуш docker-образа форка; тег образа = git describe --tags (как его ставит publish_sbe.sh).
++set -euo pipefail
++DIR=${DIR:-/opt/software/sing-box-extended}
++IMAGE=${IMAGE:-docker.io/iechechik/sing-box-extended}
++PUSH=${PUSH:-1}
++cd "$DIR"
++TAG=$(git describe --tags)
++if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
++  echo "!! рабочее дерево не закоммичено — тег может не соответствовать коду (сначала publish_sbe.sh)" >&2
++fi
++echo "== образ: $IMAGE:$TAG"
++docker build -t "$IMAGE:$TAG" .
++if [ "$PUSH" = "1" ]; then
++  docker push "$IMAGE:$TAG"
++  echo "== запушено: $IMAGE:$TAG"
++else
++  echo "== PUSH=0 — только собрано"
++fi
 diff --git a/tools/extract_sbe.sh b/tools/extract_sbe.sh
 new file mode 100755
-index 00000000..bab37b8c
+index 00000000..3c73415a
 --- /dev/null
 +++ b/tools/extract_sbe.sh
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,59 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +
 +SBE_DIR="/opt/software/sing-box-extended"
 +PATCH_FILE="/opt/software/iechechik-sbe.patch"
++BASE_FILE="/opt/software/sbe-base.txt"
++BASE_FILES="protocol/group/urltest.go common/urltest/ option/group.go"
 +
 +# 1. Сносим старую директорию
 +rm -rf "$SBE_DIR"
@@ -1204,6 +1245,24 @@ index 00000000..bab37b8c
 +echo "=> Клонируем sing-box-extended..."
 +git clone -b extended https://github.com/shtorm-7/sing-box-extended "$SBE_DIR"
 +cd "$SBE_DIR"
++NEW=$(git rev-parse HEAD)
++echo "   апстрим: $NEW ($(git describe --tags HEAD))"
++
++# 2.1 Что автор поменял в перекрытом форком коде с прошлого успешного extract
++if [ -f "$BASE_FILE" ]; then
++  OLD=$(cat "$BASE_FILE")
++  if [ "$OLD" != "$NEW" ]; then
++    echo "!! апстрим изменился: $OLD -> $NEW"
++    echo "== коммиты автора в перекрытых файлах:"
++    git log --oneline "$OLD..$NEW" -- $BASE_FILES || true
++    echo "== что именно изменилось (реши осознанно, что перенести в urltest_ext.go):"
++    git diff "$OLD" "$NEW" -- $BASE_FILES || true
++  else
++    echo "== перекрытый код апстрима не менялся ($NEW)"
++  fi
++else
++  echo "== $BASE_FILE нет — запомним текущий апстрим после применения патча"
++fi
 +
 +# 3. Клонируем UTLS
 +echo "=> Клонируем utls в vendor-utls..."
@@ -1211,13 +1270,16 @@ index 00000000..bab37b8c
 +rm -rf vendor-utls/.git
 +
 +# 4. Накатываем патч и СОЗДАЕМ .orig файлы
-+if [ -f "$PATCH_FILE" ]; then
-+  echo "=> Применяем патч $PATCH_FILE с сохранением .orig..."
-+  patch -p1 -b -z .orig < "$PATCH_FILE"
-+else
++if [ ! -f "$PATCH_FILE" ]; then
 +  echo "Ошибка: патч $PATCH_FILE не найден!"
 +  exit 1
 +fi
++echo "=> Применяем патч $PATCH_FILE с сохранением .orig..."
++if ! patch -p1 -b -z .orig < "$PATCH_FILE"; then
++  echo "!! патч не лёг (см. *.rej) — вероятно конфликт на строках швов urltest.go"
++  exit 1
++fi
++echo "$NEW" > "$BASE_FILE"
 +
 +# 5. Настраиваем remote для будущих обновлений
 +echo "=> Настраиваем remote (upstream и origin)..."
@@ -1225,6 +1287,7 @@ index 00000000..bab37b8c
 +git remote add origin https://github.com/iechechik/sing-box-extended.git
 +
 +echo "Готово! Исходники развернуты, пропатчены, .orig созданы."
++echo "Дальше: gofmt -l изменённых файлов, сборка/тесты, затем tools/publish_sbe.sh"
 +exit 0
 diff --git a/tools/make_sbe_patch.sh b/tools/make_sbe_patch.sh
 new file mode 100755
@@ -1265,10 +1328,10 @@ index 00000000..a325a6bd
 +echo "Готово: $OUT ($(wc -l < "$OUT") строк)"
 diff --git a/tools/publish_sbe.sh b/tools/publish_sbe.sh
 new file mode 100755
-index 00000000..dfb73b6e
+index 00000000..2ce49829
 --- /dev/null
 +++ b/tools/publish_sbe.sh
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,142 @@
 +#!/usr/bin/env bash
 +# Причёсывает и публикует форк после extract_sbe.sh + ручного доведения патча.
 +# Делает: remotes (origin=ssh форка, upstream=автор), возвращает мета-файлы из форка
@@ -1281,7 +1344,7 @@ index 00000000..dfb73b6e
 +DIR=${DIR:-/opt/software/sing-box-extended}
 +FORK_SSH=${FORK_SSH:-git@github.com:iechechik/sing-box-extended.git}
 +UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/shtorm-7/sing-box-extended}
-+TAG_SUFFIX=${TAG_SUFFIX:-P1EXP}
++TAG_SUFFIX=${TAG_SUFFIX:-}  # пусто = авто: следующий P<n>EXP по тегам origin
 +PUSH=${PUSH:-1}
 +
 +cd "$DIR"
@@ -1323,7 +1386,17 @@ index 00000000..dfb73b6e
 +F=$(git rev-parse origin/extended)
 +ATAG=$(git describe --tags --exact-match "$A" 2>/dev/null || true)
 +[ -n "$ATAG" ] || die "на коммите автора ($A) нет тега версии — не из чего строить имя тега"
-+TAG="${ATAG/-extended-/-ext-}-${TAG_SUFFIX}"
++PREFIX="${ATAG/-extended-/-ext-}"
++if [ -z "$TAG_SUFFIX" ]; then
++  LAST=$(git ls-remote --tags origin "refs/tags/${PREFIX}-P*EXP" 2>/dev/null | awk '{print $2}' | while read -r ref; do if [[ $ref =~ -P([0-9]+)EXP(\^\{\})?$ ]]; then echo "${BASH_REMATCH[1]}"; fi; done | sort -n | tail -1)
++  if [ -n "$LAST" ]; then
++    TAG_SUFFIX="P$((LAST+1))EXP"
++  else
++    TAG_SUFFIX="P1EXP"
++  fi
++  echo "   TAG_SUFFIX авто: $TAG_SUFFIX (последний у origin: P${LAST:-нет}EXP)"
++fi
++TAG="${PREFIX}-${TAG_SUFFIX}"
 +echo "   автор:   ${A:0:8}  $ATAG"
 +echo "   форк:    ${F:0:8}"
 +echo "   наш тег: $TAG"
@@ -1342,6 +1415,15 @@ index 00000000..dfb73b6e
 +  git checkout "$A" -- clients/desktop; echo "   выровнен по автору"
 +else
 +  echo "   совпадает с автором"
++fi
++
++say "4b. кумулятивный патч"
++if [ -x /opt/software/make_sbe_patch.sh ]; then
++  /opt/software/make_sbe_patch.sh
++  cp /opt/software/iechechik-sbe.patch tools/iechechik-sbe.patch
++  echo "   tools/iechechik-sbe.patch обновлён из /opt/software/iechechik-sbe.patch"
++else
++  echo "   !! /opt/software/make_sbe_patch.sh не найден — кумулятивный патч не обновлён"
 +fi
 +
 +say "5. коммит"
@@ -1425,18 +1507,18 @@ index 00000000..d3759796
 +echo "  git commit -m 'update: new upstream'"
 +echo "  git push origin extended"
 diff --git a/transport/trusttunnel/protocol.go b/transport/trusttunnel/protocol.go
-index 047c96c8..d0147728 100644
+index 047c96c8..ddcc604a 100644
 --- a/transport/trusttunnel/protocol.go
 +++ b/transport/trusttunnel/protocol.go
 @@ -72,6 +72,7 @@ type httpConn struct {
  	deadline   *time.Timer
  	done       chan struct{}
  	closed     bool
-+        closeOnce  sync.Once
++	closeOnce  sync.Once
  
  	mtx sync.Mutex
  }
-@@ -96,30 +97,28 @@ func (h *httpConn) waitCreated() error {
+@@ -96,29 +97,27 @@ func (h *httpConn) waitCreated() error {
  }
  
  func (h *httpConn) Close() error {
@@ -1460,35 +1542,31 @@ index 047c96c8..d0147728 100644
 -		select {
 -		case <-h.done:
 -		default:
--			close(h.done)
--		}
++	h.closeOnce.Do(func() {
++		h.mtx.Lock()
++		h.closed = true
++		h.mtx.Unlock()
++		h.setup(nil, net.ErrClosed)
++		if closer, ok := h.writer.(io.Closer); ok {
++			_ = closer.Close()
++		}
++		if h.body != nil {
++			_ = h.body.Close()
++		}
++		if h.cancelFn != nil {
++			h.cancelFn()
++		}
++		if h.closeFn != nil {
++			h.closeFn()
++		}
++		if h.done != nil {
+ 			close(h.done)
+ 		}
 -	}
--	return nil
-+        h.closeOnce.Do(func() {
-+                h.mtx.Lock()
-+                h.closed = true
-+                h.mtx.Unlock()
-+                h.setup(nil, net.ErrClosed)
-+                if closer, ok := h.writer.(io.Closer); ok {
-+                        _ = closer.Close()
-+                }
-+                if h.body != nil {
-+                        _ = h.body.Close()
-+                }
-+                if h.cancelFn != nil {
-+                        h.cancelFn()
-+                }
-+                if h.closeFn != nil {
-+                        h.closeFn()
-+                }
-+                if h.done != nil {
-+                        close(h.done)
-+                }
-+        })
-+        return nil
++	})
+ 	return nil
  }
  
- func (h *httpConn) writeFlush(p []byte) (n int, err error) {
 diff --git a/transport/wireguard/device_stack_gonet.go b/transport/wireguard/device_stack_gonet.go
 index c0421b05..3c2b7869 100644
 --- a/transport/wireguard/device_stack_gonet.go
