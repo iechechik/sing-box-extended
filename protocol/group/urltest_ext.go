@@ -28,8 +28,10 @@ const urlTestExtEnabled = true
 
 var urltestExtOnce sync.Once
 
+// urlTestRetryDelay — пауза перед повторной попыткой пробы; var, чтобы тесты могли её укоротить.
+var urlTestRetryDelay = 1500 * time.Millisecond
+
 const (
-	urlTestRetryDelay = 1500 * time.Millisecond
 	// Разброс (jitter) момента запуска плановых проверок: разные группы не должны
 	// идти залпом в одну и ту же секунду по тем же VPS.
 	// Размер джиттера = 0.5 c на участника группы, но не больше 10 c.
@@ -54,6 +56,10 @@ type urlTestExt struct {
 
 	dialAccess sync.Mutex
 	dialFails  map[string]*urlTestDialFailure
+
+	// probe — одиночная проба после серии ошибок дозвона; по умолчанию x.probeDeadCandidate
+	// (поле — точка подмены для тестов, поведение не меняет).
+	probe func(outbound adapter.Outbound, historyTag string)
 }
 
 type urlTestDialFailure struct {
@@ -78,11 +84,13 @@ func newURLTestExt(g *URLTestGroup, penalties map[string]uint16) *urlTestExt {
 			}
 		}
 	}
-	return &urlTestExt{
+	x := &urlTestExt{
 		g:         g,
 		penalties: penalties,
 		dialFails: make(map[string]*urlTestDialFailure),
 	}
+	x.probe = x.probeDeadCandidate
+	return x
 }
 
 func (g *URLTestGroup) scheduledCheck(closeChan <-chan struct{}) {
@@ -176,7 +184,7 @@ func (x *urlTestExt) noteDialFailure(ctx context.Context, outbound adapter.Outbo
 	state.lastProbe = now
 	x.dialAccess.Unlock()
 	x.g.logger.Debug("outbound ", tag, " dial failures (", dialErr, "), probing")
-	go x.probeDeadCandidate(outbound, RealTag(outbound, network))
+	go x.probe(outbound, RealTag(outbound, network))
 }
 
 // probeDeadCandidate — одиночная проба outbound'а после серии ошибок дозвона:
